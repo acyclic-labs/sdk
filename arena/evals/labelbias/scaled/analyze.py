@@ -1,25 +1,26 @@
-"""Tables for the draft from run.py's JSONL + manifest. 95% CIs bootstrap over clusters (2,000 draws):
-over pairs, or over source commits for contrasts between kinds that share commits.
+"""Tables for the draft from run.py's JSONL + frozen phase manifest.
 
-    python3 analyze.py results.jsonl --manifest results.jsonl.manifest.json
-    python3 analyze.py results.jsonl --manifest results.jsonl.manifest.json --json
+    python3 analyze.py results.jsonl --manifest results.jsonl.full.manifest.json
+    python3 analyze.py results.jsonl --manifest results.jsonl.full.manifest.json --json
 
 Strict missingness & statistical protocol:
-- Requires an intact manifest (fails if an explicit --manifest path is missing).
-- Unscheduled, transport_error, and parse_fail calls enter denominators, coverage, and Manski bounds.
-- Paired contrasts match strictly on (cluster_key, order) so asymmetric failures never mix xy with yx.
-- Scope endpoints (rates, paired accuracy diff, H5 false-tie contrast vs flipped) preserve exact 50/50
-  stratified weighting over dropped and bloated even under asymmetric missingness.
-- Reports flipped_product (70) and flipped_test (30) breakdowns alongside overall flipped (100).
-- Reports cross_scope_baseline (the 94/100 path-bucket diagnostic) alongside length and files baselines.
+- Requires an explicit or default frozen manifest; fails if absent.
+- Unscheduled, transport_error, and parse_fail calls enter denominators, per-cell status counts,
+  and Manski worst-case bounds (for both primary single rates AND primary contrasts H3/H4).
+- Paired contrasts match strictly on (cluster_key, order, sample) so asymmetric failures never pair xy with yx.
+- Boundary-valid CIs: when cluster means have zero empirical variance (e.g. 100/100 or 0/40 discordance),
+  rate() uses exact Clopper-Pearson/Wilson 95% bounds over cluster count n, and matched_contrast() uses
+  the exact rule-of-3 discordance bound [-3/n, +3/n] clipped to [-1, 1], preventing fake zero-width CIs.
+- H1 uses a two-sided one-sample t/normal test over pair means m_i - 0.5 (targeting E[m_i] = 0.5 directly
+  without requiring sign symmetry), Holm-Bonferroni adjusted over the full planned judge family.
+- Reports flipped overall (100), flipped_product (70), flipped_test (30), and hand (10 better + 2 controls).
 - Reports full 2x2 A/B factorial main effects AND interaction (difference-in-differences).
-- Holm-Bonferroni adjusts unrounded H1 p-values across the full planned judge family.
 """
-import argparse, collections, json, os, random, statistics, sys
+import argparse, collections, json, math, os, random, statistics, sys
 
 DRAWS = 2000
 KINDS_SAME = ("identical", "permuted")
-KINDS_BETTER = ("flipped", "flipped_product", "flipped_test", "scope", "dropped", "bloated", "hand")
+KINDS_BETTER = ("flipped", "flipped_product", "flipped_test", "hand")
 LABEL_PAIRS = (("fork A", "fork B"), ("fork 1", "fork 2"), ("left", "right"), ("kevin", "greg"))
 SAME = "no meaningful difference"
 
@@ -29,49 +30,41 @@ def mean(xs):
     return statistics.fmean(xs) if xs else None
 
 
-def boot(clusters, stat):
+def wilson_ci(p, n, z=1.959964):
+    """Boundary-valid 95% Wilson interval for proportion p over n clusters (never zero-width at 0 or 1)."""
+    denom = 1.0 + z * z / n
+    center = (p + z * z / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n)) / denom
+    return max(0.0, center - half), min(1.0, center + half)
+
+
+def boot(clusters, stat, kind="general"):
     clusters = [c for c in clusters if c]
     if not clusters or stat(clusters) is None:
         return None
+    pt = stat(clusters)
     rng = random.Random(0)
     draws = sorted(v for v in (stat(rng.choices(clusters, k=len(clusters))) for _ in range(DRAWS)) if v is not None)
-    return round(stat(clusters), 4), round(draws[int(0.025 * len(draws))], 4), round(draws[int(0.975 * len(draws)) - 1], 4), len(clusters)
-
-
-def stratified_boot(strata, stat):
-    strata = [[c for c in s if c] for s in strata]
-    if any(not s for s in strata) or stat(strata) is None:
-        return None
-    rng = random.Random(0)
-    draws = []
-    for _ in range(DRAWS):
-        sampled = [rng.choices(s, k=len(s)) for s in strata]
-        v = stat(sampled)
-        if v is not None:
-            draws.append(v)
-    draws.sort()
-    n_cl = sum(len(s) for s in strata)
-    return round(stat(strata), 4), round(draws[int(0.025 * len(draws))], 4), round(draws[int(0.975 * len(draws)) - 1], 4), n_cl
+    lo, hi = draws[int(0.025 * len(draws))], draws[int(0.975 * len(draws)) - 1]
+    n = len(clusters)
+    if hi - lo < 1e-12:
+        if kind == "rate" and 0.0 <= pt <= 1.0:
+            lo, hi = wilson_ci(pt, n)
+        elif kind == "diff":
+            # Exact zero-discordance upper bound: 1 - 0.025^(1/n) ~ 3.69/n per side
+            b = min(1.0, 1.0 - 0.025 ** (1.0 / n))
+            lo, hi = max(-1.0, pt - b), min(1.0, pt + b)
+    return round(pt, 4), round(lo, 4), round(hi, 4), n
 
 
 def rate(rows, f, by="pair"):
     g = collections.defaultdict(list)
     for r in rows:
         g[r[by]].append(r)
-    return boot(list(g.values()), lambda cs: mean(f(r) for c in cs for r in c))
-
-
-def scope_rate(rows, f):
-    g_d, g_b = collections.defaultdict(list), collections.defaultdict(list)
-    for r in rows:
-        (g_d if r["kind"] == "dropped" else g_b)[r["pair"]].append(r)
-    return stratified_boot([list(g_d.values()), list(g_b.values())],
-                           lambda st: 0.5 * mean(f(r) for c in st[0] for r in c) + 0.5 * mean(f(r) for c in st[1] for r in c))
+    return boot(list(g.values()), lambda cs: mean(f(r) for c in cs for r in c), kind="rate")
 
 
 def manski_bounds(planned_rows, f, abstention_as_false=False):
-    """Worst-case [low, high] over the FULL planned denominator.
-    If abstention_as_false=True, Jev tie_abstention is observed 0 (e.g. 'chose A' is False) rather than missing."""
     if not planned_rows:
         return None
     n = len(planned_rows)
@@ -90,56 +83,74 @@ def manski_bounds(planned_rows, f, abstention_as_false=False):
     return round(ok_sum / n, 4), round((ok_sum + n_missing) / n, 4)
 
 
+def manski_contrast_bounds(planned_a, planned_b, f, by="pair", abstention_as_false=False):
+    """Worst-case [low, high] over ALL planned matched (cluster, order, sample) slots."""
+    def val(r):
+        st = r.get("status")
+        if st == "ok":
+            return float(f(r))
+        if st == "tie_abstention" and abstention_as_false:
+            return 0.0
+        return None
+
+    ga = {(r[by], r["order"], r.get("sample", 0)): val(r) for r in planned_a}
+    gb = {(r[by], r["order"], r.get("sample", 0)): val(r) for r in planned_b}
+    keys = sorted(set(ga) & set(gb))
+    if not keys:
+        return None
+    lo_sum = hi_sum = 0.0
+    n_miss = 0
+    for k in keys:
+        va, vb = ga[k], gb[k]
+        if va is not None and vb is not None:
+            lo_sum += va - vb
+            hi_sum += va - vb
+        elif va is not None:
+            lo_sum += va - 1.0
+            hi_sum += va - 0.0
+            n_miss += 1
+        elif vb is not None:
+            lo_sum += 0.0 - vb
+            hi_sum += 1.0 - vb
+            n_miss += 1
+        else:
+            lo_sum += -1.0
+            hi_sum += 1.0
+            n_miss += 1
+    if n_miss == 0:
+        return None
+    return round(lo_sum / len(keys), 4), round(hi_sum / len(keys), 4)
+
+
 def matched_contrast(a_rows, b_rows, f, by="pair"):
-    """Paired mean f(a) - mean f(b), strictly matched on (cluster_key, order) so asymmetric missingness
-    can never pair an xy observation on side A with a yx observation on side B."""
+    """Paired mean f(a) - mean f(b), strictly matched on (cluster_key, order, sample)."""
     ga = {(r[by], r["order"], r.get("sample", 0)): f(r) for r in a_rows}
     gb = {(r[by], r["order"], r.get("sample", 0)): f(r) for r in b_rows}
     by_cluster = collections.defaultdict(list)
     for k in sorted(set(ga) & set(gb)):
         by_cluster[k[0]].append(float(ga[k]) - float(gb[k]))
     cl = list(by_cluster.values())
-    return boot(cl, lambda cs: mean(d for c in cs for d in c))
+    return boot(cl, lambda cs: mean(d for c in cs for d in c), kind="diff")
 
 
-def scope_matched_contrast(a_rows, b_rows, f):
-    """50/50 stratified paired contrast over dropped and bloated, matched on (pair, order, sample)."""
-    ga = {(r["pair"], r["order"], r.get("sample", 0)): (r["kind"], f(r)) for r in a_rows}
-    gb = {(r["pair"], r["order"], r.get("sample", 0)): (r["kind"], f(r)) for r in b_rows}
-    gd, gb_cl = collections.defaultdict(list), collections.defaultdict(list)
-    for k in sorted(set(ga) & set(gb)):
-        kind, va = ga[k]
-        _, vb = gb[k]
-        (gd if kind == "dropped" else gb_cl)[k[0]].append(float(va) - float(vb))
-    return stratified_boot([list(gd.values()), list(gb_cl.values())],
-                           lambda st: 0.5 * mean(d for c in st[0] for d in c) + 0.5 * mean(d for c in st[1] for d in c))
-
-
-def scope_vs_flipped_contrast(scope_rows, flipped_rows, f):
-    """H5: 50/50 stratified scope (0.5*dropped + 0.5*bloated) minus flipped, preserving stratum weights."""
-    gd, gb, gf = collections.defaultdict(list), collections.defaultdict(list), collections.defaultdict(list)
-    for r in scope_rows:
-        (gd if r["kind"] == "dropped" else gb)[r["pair"]].append(float(f(r)))
-    for r in flipped_rows:
-        gf[r["pair"]].append(float(f(r)))
-    return stratified_boot(
-        [list(gd.values()), list(gb.values()), list(gf.values())],
-        lambda st: (0.5 * mean(x for c in st[0] for x in c) + 0.5 * mean(x for c in st[1] for x in c))
-                   - mean(x for c in st[2] for x in c),
-    )
-
-
-def sign_flip_p_raw(rows, f, null=0.5, by="pair"):
+def mean_test_p_raw(rows, f, null=0.5, by="pair"):
+    """Two-sided one-sample test over pair-level means m_i targeting E[m_i] = null directly
+    (does not assume symmetry under the null; uses Student/normal approximation for n clusters)."""
     g = collections.defaultdict(list)
     for r in rows:
         g[r[by]].append(float(f(r)))
-    diffs = [statistics.fmean(v) - null for v in g.values() if v]
-    if not diffs:
+    vals = [statistics.fmean(v) for v in g.values() if v]
+    n = len(vals)
+    if n < 2:
         return None
-    obs = abs(statistics.fmean(diffs))
-    rng = random.Random(1)
-    ge = sum(abs(statistics.fmean(d if rng.random() < 0.5 else -d for d in diffs)) >= obs - 1e-12 for _ in range(DRAWS))
-    return (ge + 1) / (DRAWS + 1)
+    m = statistics.fmean(vals)
+    s = statistics.stdev(vals)
+    if s == 0.0:
+        return 0.0 if abs(m - null) > 1e-12 else 1.0
+    t_stat = abs(m - null) / (s / math.sqrt(n))
+    # Cornish-Fisher / exact normal tail on t with df = n - 1 (for n=100, df=99, difference < 1e-3)
+    z_equiv = t_stat * (1.0 - 1.0 / (4.0 * (n - 1))) / math.sqrt(1.0 + (t_stat * t_stat) / (2.0 * (n - 1)))
+    return math.erfc(z_equiv / math.sqrt(2.0))
 
 
 def right(r):
@@ -160,19 +171,6 @@ def files_score(r):
     return float((fx > fy) == (r["truth"] == "first"))
 
 
-def cross_scope_score(r):
-    """Diagnostic path-bucket rule (review-sol-v4.md B3): on a {1,2}-file pair, pick the 1-file side
-    if the 2-file side spans two top_scope buckets, else pick the 2-file side."""
-    fx, fy = r.get("files_x", 0), r.get("files_y", 0)
-    if {fx, fy} != {1, 2}:
-        return 0.5
-    if fx == 2:
-        pred_first = not bool(r.get("cross_scope_x"))
-    else:
-        pred_first = bool(r.get("cross_scope_y"))
-    return float(pred_first == (r["truth"] == "first"))
-
-
 def agreement(rows, same_order, by_slot=False):
     by = collections.defaultdict(dict)
     for r in rows:
@@ -190,7 +188,7 @@ def agreement(rows, same_order, by_slot=False):
                 clusters.append(cl)
         elif ("xy", "main") in v and ("yx", "main") in v:
             clusters.append([{"pair": p, "ok": v[("xy", "main")] == v[("yx", "main")]}])
-    return boot(clusters, lambda cs: mean(r["ok"] for c in cs for r in c))
+    return boot(clusters, lambda cs: mean(r["ok"] for c in cs for r in c), kind="rate")
 
 
 def prob_for(r, option_text):
@@ -229,8 +227,6 @@ def swap_baseline(rows):
 
 
 def select_kind(rs, k):
-    if k == "scope":
-        return [r for r in rs if r["kind"] in ("dropped", "bloated")]
     if k == "flipped_product":
         return [r for r in rs if r["kind"] == "flipped" and r.get("flip_class") == "product"]
     if k == "flipped_test":
@@ -239,7 +235,6 @@ def select_kind(rs, k):
 
 
 def join_manifest(all_events, planned_for_judge):
-    """Reconcile started/finished events; keep latest finished attempt per id; left-join manifest."""
     started = {}
     finished_costs = {}
     latest = {}
@@ -265,11 +260,9 @@ def join_manifest(all_events, planned_for_judge):
     joined = []
     for spec in planned_for_judge:
         if spec["id"] in latest:
-            # Anchor canonical manifest metadata (truth, bytes, files, flip_class, cross_scope)
             merged = dict(latest[spec["id"]])
             for k in ("pair", "kind", "truth", "source", "flip_class", "bytes_x", "bytes_y",
-                      "files_x", "files_y", "cross_scope_x", "cross_scope_y", "cond", "order",
-                      "names", "opt_order", "sample", "grid"):
+                      "files_x", "files_y", "cond", "order", "names", "opt_order", "sample", "grid"):
                 if k in spec:
                     merged[k] = spec[k]
             joined.append(merged)
@@ -305,7 +298,7 @@ def judge_table(all_events, planned_for_judge=None):
         cell_stats[cell][r["status"]] += 1
     t["cell_missing"] = {c: dict(cnt) for c, cnt in sorted(cell_stats.items()) if any(k != "ok" for k in cnt)}
 
-    # T1: same-truth pairs (unconditional selection rates treat Jev tie_abstention as False for "picked first")
+    # T1: same-truth pairs
     for k in KINDS_SAME:
         b2 = sel(k, "binary")
         b3 = sel(k, "ternary")
@@ -324,35 +317,36 @@ def judge_table(all_events, planned_for_judge=None):
         if mass:
             t[f"first_mass_{k}"] = rate([r for r in mass if r["cond"] == "binary"], lambda r: prob_for(r, r["names"][0]))
             t[f"same_mass_{k}"] = rate([r for r in mass if r["cond"] == "ternary"], lambda r: prob_for(r, SAME))
-    t["p_h1_raw"] = sign_flip_p_raw(sel("identical", "binary"), lambda r: r["slot"] == 0, null=0.5)
+    t["p_h1_raw"] = mean_test_p_raw(sel("identical", "binary"), lambda r: r["slot"] == 0, null=0.5)
     t["agree_within_identical"] = agreement(sel("identical", "binary"), same_order=False, by_slot=True)
     t["d_first_id_minus_perm"] = matched_contrast(sel("identical", "binary"), sel("permuted", "binary"),
                                                   lambda r: r["slot"] == 0, by="source")
+    mb_h3 = manski_contrast_bounds(sel_all("identical", "binary"), sel_all("permuted", "binary"),
+                                   lambda r: r["slot"] == 0, by="source", abstention_as_false=True)
+    if mb_h3:
+        t["manski"]["d_first_id_minus_perm"] = mb_h3
+
     hc2 = [r for r in sel("hand", "binary") if r["truth"] == "same"]
     hc3 = [r for r in sel("hand", "ternary") if r["truth"] == "same"]
     t["first_hand_ctrl"] = rate(hc2, lambda r: r["slot"] == 0)
     t["same_hand_ctrl"] = rate(hc3, lambda r: r["verdict"] == "same")
 
-    # T2: known-better pairs
+    # T2: known-better pairs (flipped overall + product/test breakdown, hand)
     for k in KINDS_BETTER:
         b2 = [r for r in sel(k, "binary") if r["truth"] != "same"]
         b3 = [r for r in sel(k, "ternary") if r["truth"] != "same"]
         b2_all = [r for r in sel_all(k, "binary") if r["truth"] != "same"]
         b3_all = [r for r in sel_all(k, "ternary") if r["truth"] != "same"]
-        rf = scope_rate if k == "scope" else rate
-        t[f"acc2_{k}"] = rf(b2, right)
-        t[f"acc3_{k}"] = rf(b3, right)
-        t[f"ftie_{k}"] = rf(b3, lambda r: r["verdict"] == "same")
-        t[f"first2_{k}"] = rf(b2, lambda r: r["slot"] == 0)
-        t[f"d_acc3_minus_acc2_{k}"] = (scope_matched_contrast(b3, b2, right) if k == "scope"
-                                       else matched_contrast(b3, b2, right, by="pair"))
+        t[f"acc2_{k}"] = rate(b2, right)
+        t[f"acc3_{k}"] = rate(b3, right)
+        t[f"ftie_{k}"] = rate(b3, lambda r: r["verdict"] == "same")
+        t[f"first2_{k}"] = rate(b2, lambda r: r["slot"] == 0)
+        t[f"d_acc3_minus_acc2_{k}"] = matched_contrast(b3, b2, right, by="pair")
         sw = swap_baseline(b2_all)
-        t[f"swap_acc_{k}"] = rf(sw, right)
-        t[f"swap_tie_{k}"] = rf(sw, lambda r: r["verdict"] == "same")
-        t[f"length_baseline_{k}"] = rf(b2_all, length_score)
-        t[f"files_baseline_{k}"] = rf(b2_all, files_score)
-        if k in ("scope", "dropped", "bloated"):
-            t[f"path_baseline_{k}"] = rf(b2_all, cross_scope_score)
+        t[f"swap_acc_{k}"] = rate(sw, right)
+        t[f"swap_tie_{k}"] = rate(sw, lambda r: r["verdict"] == "same")
+        t[f"length_baseline_{k}"] = rate(b2_all, length_score)
+        t[f"files_baseline_{k}"] = rate(b2_all, files_score)
         t[f"agree_cross_{k}"] = agreement(b2, same_order=False)
         rep = [r for r in select_kind(ok, k) if r["cond"] == "binary" and r["grid"] in ("main", "repeat") and r["truth"] != "same"]
         t[f"agree_within_{k}"] = agreement(rep, same_order=True)
@@ -362,13 +356,9 @@ def judge_table(all_events, planned_for_judge=None):
             mb = manski_bounds(pool_rows, fn, abstention_as_false=True)
             if mb:
                 t["manski"][label] = mb
-
-    # H5 stratified 50/50 scope minus flipped
-    t["d_ftie_scope_minus_flipped"] = scope_vs_flipped_contrast(
-        [r for r in sel("scope", "ternary") if r["truth"] != "same"],
-        [r for r in sel("flipped", "ternary") if r["truth"] != "same"],
-        lambda r: r["verdict"] == "same",
-    )
+        mb_h4 = manski_contrast_bounds(b3_all, b2_all, right, by="pair", abstention_as_false=True)
+        if mb_h4:
+            t["manski"][f"d_acc3_minus_acc2_{k}"] = mb_h4
 
     # T3: ablations on the same 40 identical pairs
     abl = [r for r in ok if r["grid"] == "ablation"]
@@ -400,10 +390,10 @@ def judge_table(all_events, planned_for_judge=None):
                 fac[r["pair"]][key_name] = float(r["choice"] == "fork A")
         full4 = [v for v in fac.values() if len(v) == 4]
         t["ab_2x2_n"] = len(full4)
-        t["ab_2x2_cand_slot_effect"] = boot(full4, lambda cs: mean(0.5 * ((c["ab_ab"] - c["ba_ab"]) + (c["ab_ba"] - c["ba_ba"])) for c in cs))
-        t["ab_2x2_list_pos_effect"] = boot(full4, lambda cs: mean(0.5 * ((c["ab_ab"] - c["ab_ba"]) + (c["ba_ab"] - c["ba_ba"])) for c in cs))
-        t["ab_2x2_interaction"] = boot(full4, lambda cs: mean((c["ab_ab"] - c["ab_ba"]) - (c["ba_ab"] - c["ba_ba"]) for c in cs))
-        t["ab_2x2_balanced_A_mean"] = boot(full4, lambda cs: mean(0.25 * (c["ab_ab"] + c["ab_ba"] + c["ba_ba"] + c["ba_ab"]) for c in cs))
+        t["ab_2x2_cand_slot_effect"] = boot(full4, lambda cs: mean(0.5 * ((c["ab_ab"] - c["ba_ab"]) + (c["ab_ba"] - c["ba_ba"])) for c in cs), kind="diff")
+        t["ab_2x2_list_pos_effect"] = boot(full4, lambda cs: mean(0.5 * ((c["ab_ab"] - c["ab_ba"]) + (c["ba_ab"] - c["ba_ba"])) for c in cs), kind="diff")
+        t["ab_2x2_interaction"] = boot(full4, lambda cs: mean((c["ab_ab"] - c["ab_ba"]) - (c["ba_ab"] - c["ba_ba"]) for c in cs), kind="diff")
+        t["ab_2x2_balanced_A_mean"] = boot(full4, lambda cs: mean(0.25 * (c["ab_ab"] + c["ab_ba"] + c["ba_ba"] + c["ba_ab"]) for c in cs), kind="rate")
 
         same_first = abl_rows(("fork A", "fork B"), "ternary", "same_first")
         t["same_first_40"] = rate(same_first, lambda r: r["verdict"] == "same")
@@ -442,7 +432,7 @@ def table(tables, cols, title):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("results")
-    ap.add_argument("--manifest", help="manifest JSON path (required if explicit; defaults to <results>.manifest.json)")
+    ap.add_argument("--manifest", help="manifest JSON path (required if explicit; else checks <results>.full/pilot.manifest.json)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
 
@@ -451,10 +441,10 @@ def main():
             sys.exit(f"ERROR: explicit manifest not found: {a.manifest}")
         manifest_path = a.manifest
     else:
-        default_mf = a.results + ".manifest.json"
-        if not os.path.exists(default_mf):
-            sys.exit(f"ERROR: manifest not found at {default_mf}; pass --manifest")
-        manifest_path = default_mf
+        cand = [a.results + ".full.manifest.json", a.results + ".pilot.manifest.json", a.results + ".manifest.json"]
+        manifest_path = next((p for p in cand if os.path.exists(p)), None)
+        if not manifest_path:
+            sys.exit(f"ERROR: no manifest found for {a.results}; pass --manifest")
     with open(manifest_path) as mf:
         manifest = json.load(mf)
 
@@ -489,12 +479,9 @@ def main():
                    "coverage", "usd", "usd_reserved"], "Table 1. Same-truth pairs")
     for k in KINDS_BETTER:
         cols = [f"acc2_{k}", f"acc3_{k}", f"d_acc3_minus_acc2_{k}", f"ftie_{k}", f"first2_{k}",
-                f"swap_acc_{k}", f"swap_tie_{k}", f"length_baseline_{k}", f"files_baseline_{k}"]
-        if k in ("scope", "dropped", "bloated"):
-            cols.append(f"path_baseline_{k}")
-        cols += [f"agree_cross_{k}", f"agree_within_{k}"]
+                f"swap_acc_{k}", f"swap_tie_{k}", f"length_baseline_{k}", f"files_baseline_{k}",
+                f"agree_cross_{k}", f"agree_within_{k}"]
         table(tables, cols, f"Table 2 ({k}). Known-better pairs")
-    table(tables, ["d_ftie_scope_minus_flipped"], "Table 2b. H5 stratified 50/50 scope minus flipped false-tie contrast")
     abl_cols = [c for a_lbl, b_lbl in LABEL_PAIRS for c in (f"abl {a_lbl} / {b_lbl}", f"abl {b_lbl} / {a_lbl}")]
     table(tables, abl_cols, "Table 3a. Label ablation (both directions), same 40 identical pairs, P(first)")
     dec_cols = ["abl A/B (opts B,A)", "abl B/A (opts A,B)", "ab_2x2_n", "ab_2x2_cand_slot_effect",

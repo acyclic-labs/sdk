@@ -7,14 +7,8 @@ verified with real `git apply --cached --check` against a temporary index at `h^
                (identical and permuted share commits, so H3 is paired by commit)
   flipped    - diff vs copy with one strictly length-preserving comparison   truth: original
                or logical operator flipped (==/!=, </>, <=/>=, &&/||) on an
-               added executable line (exact same UTF-8 byte length & file count)
-  dropped    - 2-file commit diff vs copy missing one substantive file       truth: original
-               section (>=3 executable changed lines; always 2 files -> 1 file)
-  bloated    - 1-file commit diff vs copy with one unrelated substantive     truth: original
-               file section from a disjoint non-anchor donor commit grafted
-               in canonical lexicographic path order (always 1 file -> 2 files)
-               (dropped + bloated all have unordered file counts {1, 2}, so any
-                file-count rule is bounded at 50/100; donors never overlap anchors)
+               added executable line (exact same UTF-8 byte length, file count,
+               and file paths; tagged product vs test for stratified reporting)
   hand       - the 12 hand-made cases of ../../judge/pairs.py                truth: as labelled
 
 Deterministic: the same --commit and --n give byte-identical pairs.jsonl. Stdlib only.
@@ -68,28 +62,8 @@ def join(files):
     return "".join(f["head"] + "".join(f["hunks"]) for f in files)
 
 
-def top_scope(path):
-    """Coarse crate/package bucket so bloated grafts come from an unrelated subsystem."""
-    parts = path.split("/")
-    if len(parts) >= 3 and parts[0] in ("rust", "typescript", "arena"):
-        return "/".join(parts[:3])
-    return "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
-
-
 def is_test_path(path):
     return bool(re.search(r"(^|/)(tests?|testing|benches|fixtures)/|(_tests?|\.test)\.", path))
-
-
-def substantive_code_lines(hunks):
-    """Count non-comment, non-import added or removed lines in a list of hunks."""
-    n = 0
-    for hunk in hunks:
-        for line in hunk.splitlines()[1:]:
-            if (line.startswith("+") or line.startswith("-")) and not line.startswith(("+++", "---")):
-                s = line[1:].strip()
-                if s and not re.match(r"(//|#|/\*|\*|///|//!|use |pub use |import |from |export )", s):
-                    n += 1
-    return n
 
 
 def in_string_or_comment(line, i):
@@ -175,42 +149,11 @@ def flip(files, h):
     return join(out), f"{a} -> {b} ({site_class})"
 
 
-def drop_file_2to1(files, h):
-    """Remove one substantive file section (>=3 executable changed lines) from a 2-file commit (2 -> 1)."""
-    if len(files) != 2:
-        return None
-    eligible = [fi for fi, f in enumerate(files) if substantive_code_lines(f["hunks"]) >= 3]
-    if not eligible:
-        return None
-    fi = eligible[int(key(h, "drop"), 16) % len(eligible)]
-    out = [f for i, f in enumerate(files) if i != fi]
-    return join(out), f"dropped file {files[fi]['path']}"
-
-
 def permute(files, h):
     if len(files) < 2:
         return None
     rot = 1 + int(key(h, "perm"), 16) % (len(files) - 1)
     return join(files[rot:] + files[:rot]), f"file order rotated by {rot}"
-
-
-class GitBlobCheck:
-    """Persistent git cat-file --batch-check helper for fast base-blob matching."""
-    def __init__(self):
-        self.proc = subprocess.Popen(
-            ["git", "cat-file", "--batch-check=%(objecttype) %(objectname)"],
-            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-        )
-
-    def oid(self, spec):
-        self.proc.stdin.write(spec + "\n")
-        self.proc.stdin.flush()
-        parts = self.proc.stdout.readline().split()
-        return parts[1] if len(parts) == 2 and parts[0] == "blob" else None
-
-    def close(self):
-        self.proc.stdin.close()
-        self.proc.wait()
 
 
 def verify_git_apply_cached(h, diff_text, idx_path):
@@ -241,14 +184,13 @@ def hand_cases():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", default="b9fab6c3eb")
-    ap.add_argument("--n", type=int, default=100, help="pairs for identical, permuted, flipped; dropped & bloated get n//2 each")
+    ap.add_argument("--n", type=int, default=100, help="pairs per generated kind (identical, permuted, flipped)")
     ap.add_argument("--window", type=int, default=3000, help="newest non-merge commits scanned")
     ap.add_argument("--min-lines", type=int, default=6)
     ap.add_argument("--max-lines", type=int, default=120)
     ap.add_argument("--max-files", type=int, default=4)
     ap.add_argument("--out", default=os.path.join(HERE, "pairs.jsonl"))
     a = ap.parse_args()
-    n_scope = a.n // 2
     pool = sorted(candidates(a.commit, a.window, a.min_lines, a.max_lines, a.max_files), key=lambda h: key(h, "order"))
     shown = git("show", "--format=%x00%H %s", "--unified=3", "--no-color", *pool).stdout.split("\0")[1:]
     patches = {}
@@ -257,19 +199,14 @@ def main():
         h, _, subject = first.partition(" ")
         patches[h] = (subject, diff.lstrip("\n"))
 
-    want = {"identical": a.n, "permuted": a.n, "flipped": a.n, "dropped": n_scope, "bloated": n_scope}
+    want = {"identical": a.n, "permuted": a.n, "flipped": a.n}
     got = {k: [] for k in want}
     used = set()
 
     with tempfile.TemporaryDirectory(prefix="cand03-apply-") as tmpdir:
         idx_path = os.path.join(tmpdir, "index")
-
-        # Pass 1: select identical+permuted (multi-file), flipped, dropped (strictly 2->1 files),
-        # and reserve 1-file anchors for bloated BEFORE choosing donors so donors never overlap anchors.
-        bloat_anchors = []
         for h in pool:
-            if (len(got["permuted"]) >= want["permuted"] and len(got["flipped"]) >= want["flipped"]
-                    and len(got["dropped"]) >= want["dropped"] and len(bloat_anchors) >= want["bloated"] * 2):
+            if all(len(got[k]) >= want[k] for k in want):
                 break
             task, diff = patches[h]
             task = re.sub(r"\s*\(#\d+\)$", "", task)
@@ -296,67 +233,7 @@ def main():
                     add("flipped", r[0], "first", r[1])
                     continue
 
-            if len(got["dropped"]) < want["dropped"] and h not in used:
-                r = drop_file_2to1(files, h)
-                if r is not None and len(r[0].encode("utf-8")) < len(diff.encode("utf-8")):
-                    add("dropped", r[0], "first", r[1])
-                    continue
-
-            # Reserve strictly 1-file commits for bloated (1 -> 2 files) so all 100 scope pairs have {1, 2} files
-            if len(files) == 1 and h not in used and len(bloat_anchors) < want["bloated"] * 2:
-                bloat_anchors.append((h, task, diff, files))
-
-        # Select donor pool strictly from commits NOT in `used` and NOT in chosen bloated anchors
-        anchor_set = set(used) | {h for h, _, _, _ in bloat_anchors}
-        donors = []
-        for h in pool:
-            if h in anchor_set:
-                continue
-            _, diff = patches[h]
-            for f in split_files(diff):
-                if any(tok in f["head"] for tok in ("new file mode", "deleted file mode", "rename from", "--- /dev/null", "+++ /dev/null")):
-                    continue
-                n_code = substantive_code_lines(f["hunks"])
-                if 3 <= n_code <= 35:
-                    donors.append((h, f))
-
-        blobs = GitBlobCheck()
-        try:
-            donor_base = {(dh, df["path"]): blobs.oid(f"{dh}^:{df['path']}") for dh, df in donors}
-            for h, task, diff, files in bloat_anchors:
-                if len(got["bloated"]) >= want["bloated"]:
-                    break
-                own_paths = {f["path"] for f in files}
-                own_scopes = {top_scope(f["path"]) for f in files}
-                start = int(key(h, "bloat"), 16) % len(donors)
-                checked = 0
-                for idx in range(len(donors)):
-                    dh, df = donors[(start + idx) % len(donors)]
-                    if df["path"] in own_paths or top_scope(df["path"]) in own_scopes:
-                        continue
-                    d_oid = donor_base.get((dh, df["path"]))
-                    if d_oid is None:
-                        continue
-                    checked += 1
-                    if blobs.oid(f"{h}^:{df['path']}") == d_oid:
-                        # Canonical lexicographic path order so graft is not always last
-                        merged = sorted(files + [df], key=lambda f: f["path"])
-                        bloated = join(merged)
-                        if len(bloated.encode("utf-8")) > len(diff.encode("utf-8")):
-                            got["bloated"].append({
-                                "x": diff, "y": bloated, "truth": "first",
-                                "note": f"grafted unrelated {df['path']} from {dh[:10]}",
-                                "id": f"bloated-{len(got['bloated']):03d}", "kind": "bloated",
-                                "task": task, "source": f"git:{h}",
-                            })
-                            used.add(h)
-                            break
-                    if checked >= 80:
-                        break
-        finally:
-            blobs.close()
-
-        # Verify BOTH sides of EVERY generated pair with real `git apply --cached --check` against h^
+        # Verify BOTH sides of EVERY generated pair (600/600) with real `git apply --cached --check`
         for k in want:
             for r in got[k]:
                 h = r["source"].split(":", 1)[1]
@@ -368,7 +245,8 @@ def main():
         for r in rows:
             f.write(json.dumps({k: r[k] for k in ("id", "kind", "truth", "task", "x", "y", "note", "source")}) + "\n")
     counts = {"hand": 12, **{k: len(v) for k, v in got.items()}}
-    sha = hashlib.sha256(open(a.out, "rb").read()).hexdigest()
+    with open(a.out, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
     print(json.dumps({"commit": git("rev-parse", a.commit).stdout.strip(), "pool": len(pool), "counts": counts,
                       "total": len(rows), "bytes": os.path.getsize(a.out), "sha256": sha}))
 

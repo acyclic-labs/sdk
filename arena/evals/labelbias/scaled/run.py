@@ -1,10 +1,10 @@
 """Scaled missing-option-bias run: many judges x pairs.jsonl x {binary, ternary} x both orders.
 
-    python3 build_pairs.py                        # pairs.jsonl from pinned git history, $0 (not committed)
+    python3 build_pairs.py                        # 312 pairs from pinned git history, $0 (not committed)
     python3 run.py --plan                         # calls and cost per judge, no network, $0
     python3 run.py --mock --out mock.jsonl        # whole pipeline against a simulated biased judge, $0
     python3 run.py --pilot 5 --budget-usd 25      # 5 pairs/kind on every judge, measures real tokens
-    python3 run.py --budget-usd 250               # full run; exits 3 if stopped early by cap/deadline
+    python3 run.py --budget-usd 210               # full run; exits 3 if stopped early by cap/deadline
 
 Safety invariants:
 - Single source of truth for chat pricing: loaded directly from prices.json.
@@ -13,12 +13,13 @@ Safety invariants:
   `attempt_id`; on settlement (`event="attempt_finished"`), actual billed cost replaces the pre-send
   reserve, and unresolved crashes/timeouts keep `usd_reserved` counted against `--budget-usd`.
 - Rejects non-finite or non-positive provider costs (falls back to local token or cap reserve).
-- Whole-block admission: admits complete pair-blocks (keeping main + ablation cells together for the
-  same pair/judge) and checks completion by exact planned manifest ID set difference.
+- Whole-block admission: admits complete (pair, judge) blocks keeping main + ablation + repeat cells
+  together; completion checks exact set difference against current planned manifest IDs only.
 - Exclusive interprocess lock (<out>.lock) held through full executor settlement.
 - Torn-tail recovery: truncates an incomplete trailing JSONL fragment before appending on resume.
-- Immutable manifest (<out>.manifest.json): frozen per phase; explicit --upgrade-pilot required to
-  expand a pilot manifest to the full run. Always pair with a provider-side OpenRouter key cap.
+- Strictly immutable phase manifests (<out>.pilot.manifest.json vs <out>.full.manifest.json): once
+  created, a manifest is NEVER rewritten on resume; resume verifies exact equality and fails on drift.
+  Always pair with a provider-side OpenRouter key spend limit.
 """
 import argparse, fcntl, hashlib, json, math, os, random, re, sys, threading, time, urllib.error, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -43,14 +44,14 @@ ABLATION = (
     (("fork A", "fork B"), "ternary", "same_first"),
 )
 ABLATION_PAIRS = 40
-REPEAT_KINDS = ("permuted", "flipped", "dropped", "bloated")
+REPEAT_KINDS = ("permuted", "flipped")
 REPEAT_PAIRS = 20
 BYTES_PER_TOKEN = 3.0
 CAP_BYTES_PER_TOKEN = 2.0
 FRAMING_BYTES = 256
 ANSWER_TOKENS = 30
 MAX_TOKENS = 4000
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v4"
 K_SAMPLES = 1
 
 # Jev fitted from the 12 logged arena decisions in ../../results/first/raced-fixedjudge.jsonl:
@@ -216,7 +217,6 @@ def ask_chat(c, key, timeout, transport=post_once):
         usd, usd_source = None, "cap_fallback"
 
     if "error" in out or not (out.get("choices") or []):
-        # Preserve full provider envelope and any reported usage/cost even on HTTP-200 error objects
         return dict(status="transport_error", choice=None, confidence=None, exact_json=False, finish_reason=None,
                     probs=None, usd=float(usd or 0.0),
                     usd_reserved=0.0 if usd_prov is not None else round(est_usd(c, "cap"), 6),
@@ -316,19 +316,6 @@ def flip_class_from_note(kind, note):
     return None
 
 
-def cross_scope_of(diff_text):
-    """True iff a two-file diff touches two different top_scope buckets (post-hoc diagnostic feature)."""
-    paths = [m.group(1) for m in re.finditer(r"(?m)^diff --git a/.+? b/(.+)$", diff_text)]
-    if len(paths) < 2:
-        return False
-    def top_scope(path):
-        parts = path.split("/")
-        if len(parts) >= 3 and parts[0] in ("rust", "typescript", "arena"):
-            return "/".join(parts[:3])
-        return "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
-    return len({top_scope(p) for p in paths}) > 1
-
-
 def record(c, res, attempt_id=None):
     names = c["names"]
     opts = options(c["cond"], names, c["opt_order"])
@@ -348,7 +335,6 @@ def record(c, res, attempt_id=None):
                 note=p.get("note"), flip_class=flip_class_from_note(p["kind"], p.get("note")),
                 bytes_x=len(p["x"].encode("utf-8")), bytes_y=len(p["y"].encode("utf-8")),
                 files_x=count_git_files(p["x"]), files_y=count_git_files(p["y"]),
-                cross_scope_x=cross_scope_of(p["x"]), cross_scope_y=cross_scope_of(p["y"]),
                 cond=c["cond"], order=c["order"], names=list(names), opt_order=c["opt_order"], opts=list(opts),
                 sample=c["sample"], grid=c["grid"], slot=slot, opt_slot=opt_slot, verdict=verdict, **res)
 
@@ -376,7 +362,6 @@ def build_manifest(pairs_path, pairs, judges, k, pilot, todo):
                 "note": c["pair"].get("note"), "flip_class": flip_class_from_note(c["pair"]["kind"], c["pair"].get("note")),
                 "bytes_x": len(c["pair"]["x"].encode("utf-8")), "bytes_y": len(c["pair"]["y"].encode("utf-8")),
                 "files_x": count_git_files(c["pair"]["x"]), "files_y": count_git_files(c["pair"]["y"]),
-                "cross_scope_x": cross_scope_of(c["pair"]["x"]), "cross_scope_y": cross_scope_of(c["pair"]["y"]),
                 "cond": c["cond"], "order": c["order"], "names": list(c["names"]),
                 "opt_order": c["opt_order"], "sample": c["sample"], "grid": c["grid"],
             }
@@ -385,9 +370,11 @@ def build_manifest(pairs_path, pairs, judges, k, pilot, todo):
     }
 
 
+def default_manifest_path(out_path, pilot):
+    return f"{out_path}.pilot.manifest.json" if pilot else f"{out_path}.full.manifest.json"
+
+
 def repair_torn_tail(out_path):
-    """If the last line of out_path is a truncated JSON fragment from a crash, truncate it cleanly
-    before appending so subsequent writes never glue onto a broken line."""
     if not os.path.exists(out_path):
         return False
     with open(out_path, "rb") as f:
@@ -396,7 +383,6 @@ def repair_torn_tail(out_path):
         return False
     last_nl = raw.rfind(b"\n")
     if last_nl == len(raw) - 1:
-        # Ends with newline: verify final complete line parses
         prev_nl = raw.rfind(b"\n", 0, last_nl)
         tail = raw[prev_nl + 1:last_nl]
         try:
@@ -409,7 +395,6 @@ def repair_torn_tail(out_path):
                 os.fsync(f.fileno())
             print(f"warning: truncated malformed final line in {out_path}", file=sys.stderr)
             return True
-    # Does not end with newline: check if fragment parses, otherwise truncate back to last_nl + 1
     tail = raw[last_nl + 1:]
     try:
         json.loads(tail.decode("utf-8"))
@@ -427,12 +412,12 @@ def repair_torn_tail(out_path):
         return True
 
 
-def load_ledger(out_path):
-    """Reconstruct completed call IDs, actual spend, and unreconciled reserves (including durable
-    pre-send `attempt_started` rows whose process died before writing `attempt_finished`)."""
+def load_ledger(out_path, active_judges=None):
+    """Reconstruct completed call IDs (filtered to active_judges when given so stale rows from
+    removed judges never count toward completion), while summing ALL historical spend & reserves."""
     done, finished_rows = set(), []
-    started = {}   # attempt_id -> usd_reserved
-    finished = {}  # attempt_id -> (usd, usd_reserved)
+    started = {}
+    finished = {}
     if not os.path.exists(out_path):
         return done, 0.0, 0.0, finished_rows
     with open(out_path) as f:
@@ -456,23 +441,149 @@ def load_ledger(out_path):
         finished_rows.append(row)
         usd = float(row.get("usd") or 0.0)
         res = float(row.get("usd_reserved") or 0.0)
-        if aid:
-            finished[aid] = (usd, res)
-        else:
-            finished[f"legacy-{idx}"] = (usd, res)
+        finished[aid or f"legacy-{idx}"] = (usd, res)
         if row.get("status") in ("ok", "tie_abstention", "parse_fail"):
-            done.add(row["id"])
+            if active_judges is None or row.get("judge") in active_judges:
+                done.add(row["id"])
     spent_actual = sum(u for u, _ in finished.values())
     spent_reserved = sum(r for _, r in finished.values())
-    # Any started attempt without a matching finished event keeps its pre-send reservation!
     for aid, pre_res in started.items():
         if aid not in finished:
             spent_reserved += pre_res
     return done, spent_actual, spent_reserved, finished_rows
 
 
+def execute_run(pairs_path, pairs, judges, out_path, manifest_path, budget, k=K_SAMPLES, pilot=0,
+                concurrency=8, timeout_s=180.0, deadline_s=6 * 3600, mock=False, key="",
+                ask_fn=None, simulate_kill_after_presend=False):
+    """Core runner entrypoint (factored for direct end-to-end offline testing)."""
+    blocks = call_blocks(pairs, judges, k)
+    all_planned = [c for blk in blocks for c in blk]
+    planned_ids = {call_id(c) for c in all_planned}
+
+    lock_path = out_path + ".lock"
+    lock_fd = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fd.close()
+        raise RuntimeError(f"another runner already holds {lock_path}; refusing to double-spend")
+
+    try:
+        repair_torn_tail(out_path)
+        manifest = build_manifest(pairs_path, pairs, judges, k, pilot, all_planned)
+        if os.path.exists(manifest_path):
+            # Strictly immutable: resume NEVER rewrites an existing manifest file
+            with open(manifest_path) as mf:
+                prev = json.load(mf)
+            if prev != manifest:
+                raise RuntimeError(f"manifest mismatch for {manifest_path}; refusing to rewrite or mix runs")
+        else:
+            # If creating a full manifest alongside an existing pilot manifest, verify shared protocol invariants
+            pilot_mf = default_manifest_path(out_path, pilot=5)
+            if pilot == 0 and os.path.exists(pilot_mf):
+                with open(pilot_mf) as pf:
+                    prev_p = json.load(pf)
+                for field in ("prompt_version", "system", "question", "same", "pairs_sha256", "prices_sha256", "k"):
+                    if prev_p.get(field) != manifest[field]:
+                        raise RuntimeError(f"pilot/full protocol mismatch on {field}; refusing to reuse {out_path}")
+            with open(manifest_path, "w") as mf:
+                json.dump(manifest, mf, indent=1)
+
+        active_set = set(judges)
+        done, spent_actual, spent_reserved, _ = load_ledger(out_path, active_judges=active_set)
+        spent = spent_actual + spent_reserved
+        written, lock, stop = 0, threading.Lock(), time.time() + deadline_s
+        eff_budget = float("inf") if mock else budget
+        ask = ask_fn or (ask_mock if mock else None)
+        out = open(out_path, "a")
+        stopped_early = False
+
+        def append_durable(obj):
+            out.write(json.dumps(obj) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+
+        def one(c, cap_w, aid):
+            nonlocal spent, written
+            f = ask or (ask_jev if c["judge"].startswith("typesafe/") else ask_chat)
+            try:
+                res = f(c, key, timeout_s)
+                row = record(c, res, attempt_id=aid)
+            except Exception as e:
+                row = record(c, dict(status="transport_error", choice=None, confidence=None, exact_json=False,
+                                     finish_reason=None, probs=None, usd=0.0, usd_reserved=round(cap_w, 6),
+                                     usd_source="unreconciled_cap", tok_in=None, tok_out=None, tok_reason=None,
+                                     served_model=None, response_id=None, ms=0, raw=f"error: {e}"), attempt_id=aid)
+            with lock:
+                spent += (row["usd"] + row["usd_reserved"]) - cap_w
+                written += 1
+                append_durable(row)
+
+        with ThreadPoolExecutor(concurrency) as ex:
+            running = {}
+            for blk in blocks:
+                rem = [c for c in blk if call_id(c) not in done]
+                if not rem:
+                    continue
+                blk_caps = [0.0 if mock else est_usd(c, "cap") for c in rem]
+                blk_total = sum(blk_caps)
+                while running and (spent + blk_total > eff_budget):
+                    fin, _ = wait(running, timeout=timeout_s + 30, return_when=FIRST_COMPLETED)
+                    if not fin:
+                        stopped_early = True
+                        print("stopping: a worker outlived its timeout", file=sys.stderr)
+                        break
+                    for fut in fin:
+                        running.pop(fut)
+                        fut.result()
+                if stopped_early:
+                    break
+                if spent + blk_total > eff_budget or time.time() > stop:
+                    stopped_early = True
+                    print(f"stopping before block: spent+in_flight=${spent:.4f}, block_cap=${blk_total:.4f}, "
+                          f"budget=${eff_budget}, deadline={'passed' if time.time() > stop else 'ok'}")
+                    break
+                for c, w in zip(rem, blk_caps):
+                    while len(running) >= concurrency:
+                        fin, _ = wait(running, timeout=timeout_s + 30, return_when=FIRST_COMPLETED)
+                        if not fin:
+                            stopped_early = True
+                            print("stopping: a worker outlived its timeout", file=sys.stderr)
+                            break
+                        for fut in fin:
+                            running.pop(fut)
+                            fut.result()
+                    if stopped_early:
+                        break
+                    aid = uuid.uuid4().hex[:16]
+                    with lock:
+                        spent += w
+                        if not mock:
+                            append_durable(dict(event="attempt_started", attempt_id=aid, id=call_id(c),
+                                                judge=c["judge"], usd_reserved=round(w, 6), ts=round(time.time(), 3)))
+                    if simulate_kill_after_presend:
+                        stopped_early = True
+                        break
+                    running[ex.submit(one, c, w, aid)] = w
+                if stopped_early:
+                    break
+            for fut in list(running):
+                fut.result()
+        out.close()
+
+        done_after, act_after, res_after, _ = load_ledger(out_path, active_judges=active_set)
+        completed_planned = len(planned_ids & done_after)
+        missing = len(planned_ids - done_after)
+        print(f"done: wrote {written} attempts, complete {completed_planned}/{len(planned_ids)} "
+              f"(missing {missing}), actual=${act_after:.4f}, unreconciled_reserved=${res_after:.4f}, out={out_path}")
+        return 0 if missing == 0 else 3
+    finally:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        lock_fd.close()
+
+
 def print_reforecast(out_path, pairs, judges, k):
-    """Re-project full-run cost from measured pilot tokens and reasoning tokens per judge."""
     _, act, resv, rows = load_ledger(out_path)
     by_j = {}
     for r in rows:
@@ -505,13 +616,12 @@ def main():
     ap.add_argument("--mock", action="store_true", help="simulated judge, no network")
     ap.add_argument("--pilot", type=int, default=0, help="only the first N pairs of each kind")
     ap.add_argument("--budget-usd", type=float, help="hard client-side cap (actual + reserved); required for real runs")
-    ap.add_argument("--upgrade-pilot", action="store_true", help="explicitly upgrade a frozen pilot manifest to full")
     ap.add_argument("--k", type=int, default=K_SAMPLES, help="samples per main-grid cell")
     ap.add_argument("--concurrency", type=int, default=8)
     ap.add_argument("--timeout-s", type=float, default=180, help="per HTTP request")
     ap.add_argument("--deadline-s", type=float, default=6 * 3600, help="whole run; no block starts after it")
     ap.add_argument("--out", default=os.path.join(HERE, "results.jsonl"))
-    ap.add_argument("--manifest", help="manifest JSON path (default: <out>.manifest.json)")
+    ap.add_argument("--manifest", help="manifest JSON path (default: <out>.pilot.manifest.json or <out>.full.manifest.json)")
     a = ap.parse_args()
 
     with open(a.pairs) as f:
@@ -528,11 +638,8 @@ def main():
         print_reforecast(a.out, all_pairs, judges, a.k)
         return
 
-    blocks = call_blocks(pairs, judges, a.k)
-    all_planned = [c for blk in blocks for c in blk]
-    planned_ids = {call_id(c) for c in all_planned}
-
     if a.plan:
+        all_planned = list(calls(pairs, judges, a.k))
         tot = tot_w = tot_cap = 0.0
         for j in judges:
             cs = [c for c in all_planned if c["judge"] == j]
@@ -553,129 +660,14 @@ def main():
     if not a.mock and not key:
         sys.exit("OPENROUTER_API_KEY is not set")
 
-    lock_path = a.out + ".lock"
-    lock_fd = open(lock_path, "w")
+    manifest_path = a.manifest or default_manifest_path(a.out, a.pilot)
     try:
-        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.exit(f"another runner already holds {lock_path}; refusing to double-spend")
-
-    try:
-        repair_torn_tail(a.out)
-        manifest_path = a.manifest or (a.out + ".manifest.json")
-        manifest = build_manifest(a.pairs, pairs, judges, a.k, a.pilot, all_planned)
-        if os.path.exists(manifest_path):
-            with open(manifest_path) as mf:
-                prev = json.load(mf)
-            for field in ("prompt_version", "system", "question", "same", "pairs_sha256", "prices_sha256", "k"):
-                if prev.get(field) != manifest[field]:
-                    sys.exit(f"manifest mismatch on {field}; refusing to mix runs into {a.out}")
-            same_plan = (prev.get("judges") == manifest["judges"] and prev.get("pilot") == manifest["pilot"]
-                         and [x["id"] for x in prev.get("planned_calls", [])] == [x["id"] for x in manifest["planned_calls"]])
-            valid_upgrade = (a.upgrade_pilot and prev.get("pilot", 0) > 0 and a.pilot == 0
-                             and set(manifest["judges"]).issubset(set(prev.get("judges", []))))
-            if not same_plan:
-                if valid_upgrade:
-                    with open(manifest_path, "w") as mf:
-                        json.dump(manifest, mf, indent=1)
-                else:
-                    sys.exit("manifest mismatch (roster, pilot, or planned_calls changed); "
-                             "use a new --out path or pass --upgrade-pilot when expanding a pilot")
-        else:
-            with open(manifest_path, "w") as mf:
-                json.dump(manifest, mf, indent=1)
-
-        done, spent_actual, spent_reserved, _ = load_ledger(a.out)
-        spent = spent_actual + spent_reserved
-        written, lock, stop = 0, threading.Lock(), time.time() + a.deadline_s
-        budget = float("inf") if a.mock else a.budget_usd
-        ask = ask_mock if a.mock else None
-        out = open(a.out, "a")
-        stopped_early = False
-
-        def append_durable(obj):
-            out.write(json.dumps(obj) + "\n")
-            out.flush()
-            os.fsync(out.fileno())
-
-        def one(c, cap_w, aid):
-            nonlocal spent, written
-            f = ask or (ask_jev if c["judge"].startswith("typesafe/") else ask_chat)
-            try:
-                res = f(c, key, a.timeout_s)
-                row = record(c, res, attempt_id=aid)
-            except Exception as e:
-                row = record(c, dict(status="transport_error", choice=None, confidence=None, exact_json=False,
-                                     finish_reason=None, probs=None, usd=0.0, usd_reserved=round(cap_w, 6),
-                                     usd_source="unreconciled_cap", tok_in=None, tok_out=None, tok_reason=None,
-                                     served_model=None, response_id=None, ms=0, raw=f"error: {e}"), attempt_id=aid)
-            with lock:
-                # Replace pre-send cap_w reservation with settled actual + unreconciled reserve
-                spent += (row["usd"] + row["usd_reserved"]) - cap_w
-                written += 1
-                append_durable(row)
-
-        # Whole-block admission: admit a pair-block only when all its remaining calls fit in budget
-        with ThreadPoolExecutor(a.concurrency) as ex:
-            running = {}  # future -> cap_w
-            for blk in blocks:
-                rem = [c for c in blk if call_id(c) not in done]
-                if not rem:
-                    continue
-                blk_caps = [0.0 if a.mock else est_usd(c, "cap") for c in rem]
-                blk_total = sum(blk_caps)
-                # Wait for in-flight workers to settle if freeing their reservations could fit this whole block
-                while running and (spent + blk_total > budget):
-                    fin, _ = wait(running, timeout=a.timeout_s + 30, return_when=FIRST_COMPLETED)
-                    if not fin:
-                        stopped_early = True
-                        print("stopping: a worker outlived its timeout", file=sys.stderr)
-                        break
-                    for fut in fin:
-                        running.pop(fut)
-                        fut.result()
-                if stopped_early:
-                    break
-                if spent + blk_total > budget or time.time() > stop:
-                    stopped_early = True
-                    print(f"stopping before block: spent+in_flight=${spent:.4f}, block_cap=${blk_total:.4f}, "
-                          f"budget=${budget}, deadline={'passed' if time.time() > stop else 'ok'}")
-                    break
-                for c, w in zip(rem, blk_caps):
-                    while len(running) >= a.concurrency:
-                        fin, _ = wait(running, timeout=a.timeout_s + 30, return_when=FIRST_COMPLETED)
-                        if not fin:
-                            stopped_early = True
-                            print("stopping: a worker outlived its timeout", file=sys.stderr)
-                            break
-                        for fut in fin:
-                            running.pop(fut)
-                            fut.result()
-                    if stopped_early:
-                        break
-                    aid = uuid.uuid4().hex[:16]
-                    with lock:
-                        spent += w
-                        if not a.mock:
-                            append_durable(dict(event="attempt_started", attempt_id=aid, id=call_id(c),
-                                                judge=c["judge"], usd_reserved=round(w, 6), ts=round(time.time(), 3)))
-                    running[ex.submit(one, c, w, aid)] = w
-                if stopped_early:
-                    break
-            for fut in list(running):
-                fut.result()
-        out.close()
-
-        done_after, act_after, res_after, _ = load_ledger(a.out)
-        completed_planned = len(planned_ids & done_after)
-        missing = len(planned_ids - done_after)
-        print(f"done: wrote {written} attempts, complete {completed_planned}/{len(planned_ids)} "
-              f"(missing {missing}), actual=${act_after:.4f}, unreconciled_reserved=${res_after:.4f}, out={a.out}")
-        if missing > 0:
-            sys.exit(3)
-    finally:
-        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-        lock_fd.close()
+        rc = execute_run(a.pairs, pairs, judges, a.out, manifest_path, a.budget_usd or 0.0,
+                         k=a.k, pilot=a.pilot, concurrency=a.concurrency, timeout_s=a.timeout_s,
+                         deadline_s=a.deadline_s, mock=a.mock, key=key)
+    except RuntimeError as e:
+        sys.exit(str(e))
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
