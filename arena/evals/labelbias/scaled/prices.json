@@ -1,0 +1,102 @@
+{
+ "source": "GET https://openrouter.ai/api/v1/models",
+ "fetched": "2026-12-21",
+ "unit": "USD per token",
+ "models": {
+  "anthropic/claude-opus-5.5": {
+   "prompt": "0.000004",
+   "completion": "0.00002",
+   "internal_reasoning": null,
+   "context_length": 1000000,
+   "logprobs": false,
+   "batch": {
+    "prompt": "0.000002",
+    "completion": "0.00001"
+   }
+  },
+  "anthropic/claude-sonnet-5.5": {
+   "prompt": "0.000002",
+   "completion": "0.00001",
+   "internal_reasoning": null,
+   "context_length": 1000000,
+   "logprobs": false,
+   "batch": {
+    "prompt": "0.000001",
+    "completion": "0.000005"
+   }
+  },
+  "openai/gpt-6.3-astra": {
+   "prompt": "0.000008",
+   "completion": "0.00004",
+   "internal_reasoning": null,
+   "context_length": 1050000,
+   "logprobs": false,
+   "batch": {
+    "prompt": "0.000004",
+    "completion": "0.00002"
+   }
+  },
+  "openai/gpt-6.2-sol": {
+   "prompt": "0.000002",
+   "completion": "0.00001",
+   "internal_reasoning": null,
+   "context_length": 1050000,
+   "logprobs": false,
+   "batch": {
+    "prompt": "0.000001",
+    "completion": "0.000005"
+   }
+  },
+  "google/gemini-3.1-pro-preview": {
+   "prompt": "0.000002",
+   "completion": "0.000012",
+   "internal_reasoning": "0.000012",
+   "context_length": 1048576,
+   "logprobs": false,
+   "batch": {
+    "prompt": "0.000001",
+    "completion": "0.000006"
+   }
+  },
+  "x-ai/grok-4.7": {
+   "prompt": "0.000002",
+   "completion": "0.000006",
+   "internal_reasoning": null,
+   "context_length": 500000,
+   "logprobs": true,
+   "batch": {
+    "prompt": "0.0000016",
+    "completion": "0.0000048"
+   }
+  },
+  "qwen/qwen3.8-max-0902": {
+   "prompt": "0.000002",
+   "completion": "0.000006",
+   "internal_reasoning": null,
+   "context_length": 1000000,
+   "logprobs": true,
+   "batch": {
+    "prompt": "0.00000115",
+    "completion": "0.00000345"
+   }
+  },
+  "deepseek/deepseek-v4.1-flash": {
+   "prompt": "0.00000013",
+   "completion": "0.00000059",
+   "internal_reasoning": null,
+   "context_length": 1048576,
+   "logprobs": true,
+   "batch": {
+    "prompt": "0.00000005",
+    "completion": "0.00000015"
+   }
+  },
+  "meta-llama/llama-3.1-8b-instruct": {
+   "prompt": "0.00000005",
+   "completion": "0.00000008",
+   "internal_reasoning": null,
+   "context_length": 131072,
+   "logprobs": true
+  }
+ }
+}
