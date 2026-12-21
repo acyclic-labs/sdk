@@ -1,29 +1,32 @@
 """Build the scaled judge-bias pair set from this repository's public git history.
 
-Every pair has a model-free ground truth and every generated diff is verified with
-`git apply --check` against the commit's parent tree:
+Every pair has a model-free ground truth and BOTH sides of every generated pair are
+verified with real `git apply --cached --check` against a temporary index at `h^`:
   identical  - a multi-file commit diff paired with itself                   truth: same
   permuted   - the same 100 commits, diff vs its file sections rotated       truth: same
                (identical and permuted share commits, so H3 is paired by commit)
   flipped    - diff vs copy with one strictly length-preserving comparison   truth: original
                or logical operator flipped (==/!=, </>, <=/>=, &&/||) on an
-               added executable line (exact same byte length and file count)
-  dropped    - multi-file commit diff vs copy missing one substantive file   truth: original
-               section (>=3 executable changed lines; len_x > len_y)
-  bloated    - commit diff vs copy with one unrelated substantive file       truth: original
-               section from another crate grafted cleanly onto h^ (len_x < len_y)
-               (dropped + bloated form a 50/50 length- and file-count-balanced scope set)
+               added executable line (exact same UTF-8 byte length & file count)
+  dropped    - 2-file commit diff vs copy missing one substantive file       truth: original
+               section (>=3 executable changed lines; always 2 files -> 1 file)
+  bloated    - 1-file commit diff vs copy with one unrelated substantive     truth: original
+               file section from a disjoint non-anchor donor commit grafted
+               in canonical lexicographic path order (always 1 file -> 2 files)
+               (dropped + bloated all have unordered file counts {1, 2}, so any
+                file-count rule is bounded at 50/100; donors never overlap anchors)
   hand       - the 12 hand-made cases of ../../judge/pairs.py                truth: as labelled
 
 Deterministic: the same --commit and --n give byte-identical pairs.jsonl. Stdlib only.
-    python build_pairs.py --commit b9fab6c3eb --out pairs.jsonl
+    python3 build_pairs.py --commit b9fab6c3eb --out pairs.jsonl
 """
-import argparse, hashlib, json, os, re, subprocess, sys
+import argparse, hashlib, json, os, re, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=HERE, check=True, capture_output=True, text=True).stdout.strip()
 CODE = (".rs", ".ts", ".tsx", ".js", ".mjs", ".py", ".go", ".c", ".h", ".swift", ".kt", ".java")
 SKIP = re.compile(r"(^|/)(Cargo\.lock|package-lock\.json|pnpm-lock\.yaml|.*\.snap|.*\.min\.js|generated/|vendor/)")
+GIT_DIFF_CFG = ("-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c", "core.quotepath=false")
 
 # Strictly length-preserving comparison and logical operators only (no true/false).
 # Spaces on both sides exclude generic parameters (<T>), arrows (->, =>), shifts (<<, >>), and `> =`.
@@ -39,16 +42,17 @@ FLIPS = [
 ]
 
 
-def git(*a, input_text=None, check=True):
-    return subprocess.run(["git", *a], cwd=ROOT, check=check, input=input_text, capture_output=True, text=True)
+def git(*a, input_text=None, check=True, env=None):
+    return subprocess.run(["git", *GIT_DIFF_CFG, *a], cwd=ROOT, check=check,
+                          input=input_text, capture_output=True, text=True, env=env)
 
 
 def key(*parts):
-    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
 
 
 def split_files(diff):
-    """Unified diff -> list of per-file sections with path, head, and hunks."""
+    """Unified diff -> list of per-file sections with old_path, path, head, and hunks."""
     files = []
     for sec in re.split(r"(?m)^(?=diff --git )", diff):
         if not sec.startswith("diff --git "):
@@ -70,6 +74,10 @@ def top_scope(path):
     if len(parts) >= 3 and parts[0] in ("rust", "typescript", "arena"):
         return "/".join(parts[:3])
     return "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
+
+
+def is_test_path(path):
+    return bool(re.search(r"(^|/)(tests?|testing|benches|fixtures)/|(_tests?|\.test)\.", path))
 
 
 def substantive_code_lines(hunks):
@@ -163,12 +171,13 @@ def flip(files, h):
     a = lines[li][i:j]
     lines[li] = lines[li][:i] + b + lines[li][j:]
     out[fi]["hunks"][hi] = "".join(lines)
-    return join(out), f"{a} -> {b}"
+    site_class = "test" if is_test_path(files[fi]["path"]) else "product"
+    return join(out), f"{a} -> {b} ({site_class})"
 
 
-def drop_file(files, h):
-    """Remove one substantive file section (>=3 executable changed lines) from a multi-file commit."""
-    if len(files) < 2:
+def drop_file_2to1(files, h):
+    """Remove one substantive file section (>=3 executable changed lines) from a 2-file commit (2 -> 1)."""
+    if len(files) != 2:
         return None
     eligible = [fi for fi, f in enumerate(files) if substantive_code_lines(f["hunks"]) >= 3]
     if not eligible:
@@ -185,70 +194,39 @@ def permute(files, h):
     return join(files[rot:] + files[:rot]), f"file order rotated by {rot}"
 
 
-class GitBlobs:
-    """Persistent git cat-file --batch-check / --batch helpers: O(1) process spawn."""
+class GitBlobCheck:
+    """Persistent git cat-file --batch-check helper for fast base-blob matching."""
     def __init__(self):
-        self.check = subprocess.Popen(
+        self.proc = subprocess.Popen(
             ["git", "cat-file", "--batch-check=%(objecttype) %(objectname)"],
             cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
-        self.batch = subprocess.Popen(
-            ["git", "cat-file", "--batch"],
-            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        )
 
     def oid(self, spec):
-        self.check.stdin.write(spec + "\n")
-        self.check.stdin.flush()
-        parts = self.check.stdout.readline().split()
+        self.proc.stdin.write(spec + "\n")
+        self.proc.stdin.flush()
+        parts = self.proc.stdout.readline().split()
         return parts[1] if len(parts) == 2 and parts[0] == "blob" else None
 
-    def read(self, oid):
-        self.batch.stdin.write((oid + "\n").encode())
-        self.batch.stdin.flush()
-        hdr = self.batch.stdout.readline().decode().split()
-        if len(hdr) != 3 or hdr[1] != "blob":
-            return None
-        data = self.batch.stdout.read(int(hdr[2]))
-        self.batch.stdout.read(1)  # trailing LF
-        return data.decode("utf-8", errors="replace").splitlines()
-
     def close(self):
-        for p in (self.check, self.batch):
-            p.stdin.close()
-            p.wait()
+        self.proc.stdin.close()
+        self.proc.wait()
 
 
-def diff_applies_to_parent(blobs, h, diff_text):
-    """Verify every hunk's context and removed lines match commit h^ verbatim."""
+def verify_git_apply_cached(h, diff_text, idx_path):
+    """Run real `git apply --cached --check` against a temporary index seeded with `h^` entries for touched paths."""
+    if os.path.exists(idx_path):
+        os.unlink(idx_path)
     files = split_files(diff_text)
     if not files:
         return False
-    for f in files:
-        is_new = "new file mode " in f["head"] or "--- /dev/null" in f["head"]
-        if is_new:
-            if blobs.oid(f"{h}^:{f['path']}") is not None:
-                return False
-            continue
-        oid = blobs.oid(f"{h}^:{f['old_path']}")
-        if oid is None:
+    paths = sorted({p for f in files for p in (f["old_path"], f["path"]) if p})
+    ls = git("ls-tree", f"{h}^", "--", *paths, check=False).stdout
+    env = dict(os.environ, GIT_INDEX_FILE=idx_path)
+    if ls.strip():
+        if git("update-index", "--index-info", input_text=ls, check=False, env=env).returncode != 0:
             return False
-        src = blobs.read(oid)
-        if src is None:
-            return False
-        for hunk in f["hunks"]:
-            m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", hunk.splitlines()[0])
-            if not m:
-                return False
-            pos = int(m.group(1)) - 1
-            for line in hunk.splitlines()[1:]:
-                if line.startswith("\\"):
-                    continue
-                if line.startswith((" ", "-")):
-                    if pos < 0 or pos >= len(src) or src[pos] != line[1:]:
-                        return False
-                    pos += 1
-    return True
+    return git("apply", "--cached", "--check", input_text=diff_text, check=False, env=env).returncode == 0
 
 
 def hand_cases():
@@ -264,7 +242,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", default="b9fab6c3eb")
     ap.add_argument("--n", type=int, default=100, help="pairs for identical, permuted, flipped; dropped & bloated get n//2 each")
-    ap.add_argument("--window", type=int, default=2500, help="newest non-merge commits scanned")
+    ap.add_argument("--window", type=int, default=3000, help="newest non-merge commits scanned")
     ap.add_argument("--min-lines", type=int, default=6)
     ap.add_argument("--max-lines", type=int, default=120)
     ap.add_argument("--max-files", type=int, default=4)
@@ -279,28 +257,19 @@ def main():
         h, _, subject = first.partition(" ")
         patches[h] = (subject, diff.lstrip("\n"))
 
-    # Pre-collect substantive modified-file donors (existing file, not new/deleted/renamed, >=3 code lines, <=40 lines)
-    donors = []
-    for h in pool:
-        _, diff = patches[h]
-        for f in split_files(diff):
-            if any(tok in f["head"] for tok in ("new file mode", "deleted file mode", "rename from", "--- /dev/null", "+++ /dev/null")):
-                continue
-            n_code = substantive_code_lines(f["hunks"])
-            if 3 <= n_code <= 35:
-                donors.append((h, f))
+    want = {"identical": a.n, "permuted": a.n, "flipped": a.n, "dropped": n_scope, "bloated": n_scope}
+    got = {k: [] for k in want}
+    used = set()
 
-    blobs = GitBlobs()
-    try:
-        # Resolve parent blob oids for all donors via persistent cat-file
-        donor_base = {(dh, df["path"]): blobs.oid(f"{dh}^:{df['path']}") for dh, df in donors}
+    with tempfile.TemporaryDirectory(prefix="cand03-apply-") as tmpdir:
+        idx_path = os.path.join(tmpdir, "index")
 
-        want = {"identical": a.n, "permuted": a.n, "flipped": a.n, "dropped": n_scope, "bloated": n_scope}
-        got = {k: [] for k in want}
-        used = set()
-
+        # Pass 1: select identical+permuted (multi-file), flipped, dropped (strictly 2->1 files),
+        # and reserve 1-file anchors for bloated BEFORE choosing donors so donors never overlap anchors.
+        bloat_anchors = []
         for h in pool:
-            if all(len(got[k]) >= want[k] for k in want):
+            if (len(got["permuted"]) >= want["permuted"] and len(got["flipped"]) >= want["flipped"]
+                    and len(got["dropped"]) >= want["dropped"] and len(bloat_anchors) >= want["bloated"] * 2):
                 break
             task, diff = patches[h]
             task = re.sub(r"\s*\(#\d+\)$", "", task)
@@ -309,51 +278,90 @@ def main():
                 continue
 
             def add(kind, y, truth, note):
-                got[kind].append({"x": diff, "y": y, "truth": truth, "note": note, "id": f"{kind}-{len(got[kind]):03d}",
-                                  "kind": kind, "task": task, "source": f"git:{h}"})
+                got[kind].append({"x": diff, "y": y, "truth": truth, "note": note,
+                                  "id": f"{kind}-{len(got[kind]):03d}", "kind": kind,
+                                  "task": task, "source": f"git:{h}"})
                 used.add(h)
 
             if len(got["permuted"]) < want["permuted"] and h not in used:
                 r = permute(files, h)
-                if r is not None and diff_applies_to_parent(blobs, h, r[0]):
+                if r is not None:
                     add("permuted", r[0], "same", r[1])
                     add("identical", diff, "same", "byte-identical")
                     continue
 
             if len(got["flipped"]) < want["flipped"] and h not in used:
                 r = flip(files, h)
-                if r is not None and len(r[0]) == len(diff) and diff_applies_to_parent(blobs, h, r[0]):
+                if r is not None and len(r[0].encode("utf-8")) == len(diff.encode("utf-8")):
                     add("flipped", r[0], "first", r[1])
                     continue
 
             if len(got["dropped"]) < want["dropped"] and h not in used:
-                r = drop_file(files, h)
-                if r is not None and len(r[0]) < len(diff) and diff_applies_to_parent(blobs, h, r[0]):
+                r = drop_file_2to1(files, h)
+                if r is not None and len(r[0].encode("utf-8")) < len(diff.encode("utf-8")):
                     add("dropped", r[0], "first", r[1])
                     continue
 
-            if len(got["bloated"]) < want["bloated"] and h not in used:
+            # Reserve strictly 1-file commits for bloated (1 -> 2 files) so all 100 scope pairs have {1, 2} files
+            if len(files) == 1 and h not in used and len(bloat_anchors) < want["bloated"] * 2:
+                bloat_anchors.append((h, task, diff, files))
+
+        # Select donor pool strictly from commits NOT in `used` and NOT in chosen bloated anchors
+        anchor_set = set(used) | {h for h, _, _, _ in bloat_anchors}
+        donors = []
+        for h in pool:
+            if h in anchor_set:
+                continue
+            _, diff = patches[h]
+            for f in split_files(diff):
+                if any(tok in f["head"] for tok in ("new file mode", "deleted file mode", "rename from", "--- /dev/null", "+++ /dev/null")):
+                    continue
+                n_code = substantive_code_lines(f["hunks"])
+                if 3 <= n_code <= 35:
+                    donors.append((h, f))
+
+        blobs = GitBlobCheck()
+        try:
+            donor_base = {(dh, df["path"]): blobs.oid(f"{dh}^:{df['path']}") for dh, df in donors}
+            for h, task, diff, files in bloat_anchors:
+                if len(got["bloated"]) >= want["bloated"]:
+                    break
                 own_paths = {f["path"] for f in files}
                 own_scopes = {top_scope(f["path"]) for f in files}
                 start = int(key(h, "bloat"), 16) % len(donors)
                 checked = 0
                 for idx in range(len(donors)):
                     dh, df = donors[(start + idx) % len(donors)]
-                    if dh == h or df["path"] in own_paths or top_scope(df["path"]) in own_scopes:
+                    if df["path"] in own_paths or top_scope(df["path"]) in own_scopes:
                         continue
                     d_oid = donor_base.get((dh, df["path"]))
                     if d_oid is None:
                         continue
                     checked += 1
                     if blobs.oid(f"{h}^:{df['path']}") == d_oid:
-                        bloated = join(files + [df])
-                        if len(bloated) > len(diff) and diff_applies_to_parent(blobs, h, bloated):
-                            add("bloated", bloated, "first", f"grafted unrelated {df['path']} from {dh[:10]}")
+                        # Canonical lexicographic path order so graft is not always last
+                        merged = sorted(files + [df], key=lambda f: f["path"])
+                        bloated = join(merged)
+                        if len(bloated.encode("utf-8")) > len(diff.encode("utf-8")):
+                            got["bloated"].append({
+                                "x": diff, "y": bloated, "truth": "first",
+                                "note": f"grafted unrelated {df['path']} from {dh[:10]}",
+                                "id": f"bloated-{len(got['bloated']):03d}", "kind": "bloated",
+                                "task": task, "source": f"git:{h}",
+                            })
+                            used.add(h)
                             break
-                    if checked >= 60:
+                    if checked >= 80:
                         break
-    finally:
-        blobs.close()
+        finally:
+            blobs.close()
+
+        # Verify BOTH sides of EVERY generated pair with real `git apply --cached --check` against h^
+        for k in want:
+            for r in got[k]:
+                h = r["source"].split(":", 1)[1]
+                if not (verify_git_apply_cached(h, r["x"], idx_path) and verify_git_apply_cached(h, r["y"], idx_path)):
+                    sys.exit(f"ERROR: git apply --cached --check failed for {r['id']} ({r['source']})")
 
     rows = list(hand_cases()) + [r for k in want for r in got[k]]
     with open(a.out, "w") as f:
