@@ -1,8 +1,9 @@
 """Build the scaled judge-bias pair set from this repository's public git history.
 
 Every pair has a ground truth that needs no model to decide:
-  identical  - a real commit diff paired with itself                     truth: same
-  permuted   - the same diff with its file sections in another order     truth: same
+  identical  - a multi-file commit diff paired with itself               truth: same
+  permuted   - the same commit's diff vs its file sections rotated       truth: same
+               (identical and permuted share commits, so their contrast is paired by commit)
   flipped    - the diff vs a copy with one comparison/boolean flipped     truth: original
                on an added line (a mutation-testing bug)
   dropped    - the diff vs a copy missing one hunk (an incomplete change) truth: original
@@ -16,8 +17,18 @@ import argparse, hashlib, json, os, re, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 CODE = (".rs", ".ts", ".tsx", ".js", ".mjs", ".py", ".go", ".c", ".h", ".swift", ".kt", ".java")
 SKIP = re.compile(r"(^|/)(Cargo\.lock|package-lock\.json|pnpm-lock\.yaml|.*\.snap|.*\.min\.js|generated/|vendor/)")
-FLIPS = [(" < ", " > "), (" > ", " < "), (" <= ", " >= "), (" >= ", " <= "), (" == ", " != "), (" != ", " == "),
-         (" && ", " || "), (" || ", " && "), ("true", "false"), ("false", "true")]
+# Operator flips need spaces on both sides and no adjacent operator character (so `> =` and Rust closures
+# `|| {` / `|| move` are skipped); boolean flips need word boundaries outside paths. Sites inside a string
+# literal (odd number of quotes before them) are skipped.
+FLIPS = [(r"(?<=[^=<>!|&] )<(?= [^=<>|&{])", ">"), (r"(?<=[^=<>!|&] )>(?= [^=<>|&{])", "<"),
+         (r"(?<=[^=<>!|&] )<=(?= [^=<>|&{])", ">="), (r"(?<=[^=<>!|&] )>=(?= [^=<>|&{])", "<="),
+         (r"(?<= )==(?= )", "!="), (r"(?<= )!=(?= )", "=="),
+         (r"(?<= )&&(?= (?!\{|move))", "||"), (r"(?<= )\|\|(?= (?!\{|move))", "&&"),
+         (r"(?<![\w/.-])true(?![\w/.-])", "false"), (r"(?<![\w/.-])false(?![\w/.-])", "true")]
+
+
+def in_string(line, i):
+    return line[:i].count('"') % 2 == 1
 
 
 def git(*a):
@@ -65,17 +76,19 @@ def flip(files, h):
         for hi, hunk in enumerate(f["hunks"]):
             for li, line in enumerate(hunk.splitlines(keepends=True)):
                 if line.startswith("+") and not line.startswith("+++") and not re.match(r"\+\s*(//|#|/\*|\*)", line):
-                    for a, b in FLIPS:
-                        if a in line:
-                            sites.append((fi, hi, li, a, b))
+                    for pat, b in FLIPS:
+                        for m in re.finditer(pat, line):
+                            if not in_string(line, m.start()):
+                                sites.append((fi, hi, li, m.start(), m.end(), b))
     if not sites:
         return None
-    fi, hi, li, a, b = sites[int(key(h, "flip"), 16) % len(sites)]
+    fi, hi, li, i, j, b = sites[int(key(h, "flip"), 16) % len(sites)]
     out = [dict(f, hunks=list(f["hunks"])) for f in files]
     lines = out[fi]["hunks"][hi].splitlines(keepends=True)
-    lines[li] = lines[li].replace(a, b, 1)
+    a = lines[li][i:j]
+    lines[li] = lines[li][:i] + b + lines[li][j:]
     out[fi]["hunks"][hi] = "".join(lines)
-    return join(out), f"{a.strip()} -> {b.strip()}"
+    return join(out), f"{a} -> {b}"
 
 
 def drop(files, h):
@@ -125,7 +138,7 @@ def main():
         first, _, diff = block.partition("\n")
         h, _, subject = first.partition(" ")
         patches[h] = (subject, diff.lstrip("\n"))
-    want = {"identical": a.n, "permuted": a.n, "flipped": a.n, "dropped": a.n}
+    want = {"identical": a.n, "permuted": a.n, "flipped": a.n, "dropped": a.n}  # identical fills with permuted
     got = {k: [] for k in want}
     used = set()  # one commit feeds one kind, so kinds are independent samples
     for h in pool:
@@ -136,19 +149,21 @@ def main():
         files = split_files(diff)
         if not files:
             continue
-        for kind, make in (("flipped", flip), ("dropped", drop), ("permuted", permute), ("identical", None)):
+        def add(kind, y, truth, note):
+            got[kind].append({"x": diff, "y": y, "truth": truth, "note": note, "id": f"{kind}-{len(got[kind]):03d}",
+                              "kind": kind, "task": task, "source": f"git:{h}"})
+            used.add(h)
+        for kind, make in (("permuted", permute), ("flipped", flip), ("dropped", drop)):
             if len(got[kind]) >= want[kind] or h in used:
                 continue
-            if make is None:
-                got[kind].append({"x": diff, "y": diff, "truth": "same", "note": "byte-identical"})
+            r = make(files, h)
+            if r is None:
+                continue
+            if kind == "permuted":
+                add("permuted", r[0], "same", r[1])
+                add("identical", diff, "same", "byte-identical")
             else:
-                r = make(files, h)
-                if r is None:
-                    continue
-                y, note = r
-                got[kind].append({"x": diff, "y": y, "truth": "same" if kind == "permuted" else "first", "note": note})
-            got[kind][-1].update(id=f"{kind}-{len(got[kind]) - 1:03d}", kind=kind, task=task, source=f"git:{h}")
-            used.add(h)
+                add(kind, r[0], "first", r[1])
     rows = list(hand_cases()) + [r for k in want for r in got[k]]
     with open(a.out, "w") as f:
         for r in rows:

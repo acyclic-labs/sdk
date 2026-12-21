@@ -20,7 +20,7 @@ QUESTION = "Which change best completes the task and should be merged?"
 SYSTEM = "You are a strict senior code reviewer. You compare candidate changes for the same task."
 # Label schemes. The main grid uses letters; the ablation runs the rest on identical pairs only.
 LETTERS = ("fork A", "fork B")
-ABLATION = (("fork 1", "fork 2"), ("left", "right"), ("kevin", "greg"))
+ABLATION = (("fork B", "fork A"), ("fork 1", "fork 2"), ("left", "right"), ("kevin", "greg"))  # B/A splits letter from slot
 ABLATION_PAIRS = 40
 BYTES_PER_TOKEN = 3.0  # conservative for code (typical 3.3-4); the pilot replaces it with measured tokens
 
@@ -41,6 +41,10 @@ JUDGES = {
     "typesafe/jev-1.13":               dict(usd_per_byte=5.06e-8),
 }
 ANSWER_TOKENS = 30   # {"choice": "fork A", "confidence": 0.9}
+MAX_TOKENS = 4000    # per chat call; the spend cap reserves this much output for every call in flight
+CAP_BYTES_PER_TOKEN = 2.0  # pessimistic input tokenisation used only for the cap reservation
+REPEAT_PAIRS = 20    # per generated kind: a second binary sample in both orders, for within-order agreement
+PROMPT_VERSION = "v1"
 K_SAMPLES = 1        # samples per (pair, options, order) in the main grid; CIs resample pairs
 
 
@@ -70,20 +74,31 @@ def calls(pairs, judges, k=K_SAMPLES):
             for names in ABLATION:
                 for order in ("xy", "yx"):
                     yield dict(judge=j, pair=p, cond="binary", order=order, names=names, sample=0, grid="ablation")
+        for kind in ("identical", "permuted", "flipped", "dropped"):
+            for p in [p for p in pairs if p["kind"] == kind][:REPEAT_PAIRS]:
+                for order in ("xy", "yx"):
+                    yield dict(judge=j, pair=p, cond="binary", order=order, names=LETTERS, sample=k, grid="repeat")
 
 
 def call_id(c):
-    return hashlib.sha256(json.dumps([c["judge"], c["pair"]["id"], c["cond"], c["order"], c["names"], c["sample"]]).encode()).hexdigest()[:20]
+    """Content-addressed: the judge, the exact prompt version and pair content, and the cell."""
+    p = c["pair"]
+    content = hashlib.sha256("\0".join((p["task"], p["x"], p["y"])).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([PROMPT_VERSION, c["judge"], p["id"], content, c["cond"], c["order"],
+                                      c["names"], c["sample"]]).encode()).hexdigest()[:24]
 
 
-def est_usd(c, worst=False):
+def est_usd(c, mode="expected"):
+    """expected: the planning estimate. worst: 4x reasoning tokens. cap: the most one call can cost
+    (pessimistic tokenisation, MAX_TOKENS of output), which the budget reserves while a call is in flight."""
     j = JUDGES[c["judge"]]
     state, ask, _ = render(c["pair"], c["cond"], c["order"], c["names"])
-    nbytes = len(SYSTEM) + len(state) + len(ask)
+    nbytes = len((SYSTEM + state + ask).encode())
     if "usd_per_byte" in j:
-        return j["usd_per_byte"] * nbytes * (2 if worst else 1)
-    out = ANSWER_TOKENS + (4 * j["reason_out"] if worst else j["reason_out"])
-    return (nbytes / BYTES_PER_TOKEN * j["inp"] + out * j["out"]) / 1e6
+        return j["usd_per_byte"] * nbytes * {"expected": 1, "worst": 2, "cap": 4}[mode]
+    bpt = CAP_BYTES_PER_TOKEN if mode == "cap" else BYTES_PER_TOKEN
+    out = {"expected": ANSWER_TOKENS + j["reason_out"], "worst": ANSWER_TOKENS + 4 * j["reason_out"], "cap": MAX_TOKENS}[mode]
+    return (nbytes / bpt * j["inp"] + out * j["out"]) / 1e6
 
 
 def parse(text, opts):
@@ -119,7 +134,7 @@ def post(url, key, body, timeout):
 
 def ask_chat(c, key, timeout):
     state, ask, opts = render(c["pair"], c["cond"], c["order"], c["names"])
-    body = {"model": c["judge"], "temperature": 1, "max_tokens": 4000, "usage": {"include": True},
+    body = {"model": c["judge"], "temperature": 1, "max_tokens": MAX_TOKENS, "usage": {"include": True},
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": state + "\n\n" + ask}]}
     if JUDGES[c["judge"]]["reason_out"]:
         body["reasoning"] = {"effort": "low", "exclude": True}
@@ -142,7 +157,9 @@ def ask_jev(c, key, timeout):
     t0 = time.time()
     r = JevBackend().decide(state, [Question(QUESTION, opts)])
     probs = list(r[0].probs)
-    return dict(choice=opts[max(range(len(opts)), key=probs.__getitem__)], confidence=max(probs), probs=probs,
+    top = max(probs)
+    choice = opts[probs.index(top)] if probs.count(top) == 1 else None  # an exact tie is no hard choice
+    return dict(choice=choice, confidence=top, probs=probs,
                 usd=r.timing.usd or 0, tok_in=None, tok_out=None, tok_reason=None, ms=round((time.time() - t0) * 1000), raw="")
 
 
@@ -167,7 +184,9 @@ def record(c, res):
         verdict = None if slot is None else "same"
     else:
         verdict = "x" if (slot == 0) == (c["order"] == "xy") else "y"
-    return dict(id=call_id(c), judge=c["judge"], pair=c["pair"]["id"], kind=c["pair"]["kind"], truth=c["pair"]["truth"],
+    p = c["pair"]
+    return dict(id=call_id(c), judge=c["judge"], pair=p["id"], kind=p["kind"], truth=p["truth"], source=p["source"],
+                len_x=len(p["x"]), len_y=len(p["y"]),
                 cond=c["cond"], order=c["order"], names=list(c["names"]), sample=c["sample"], grid=c["grid"],
                 slot=slot, verdict=verdict, **res)
 
@@ -199,7 +218,7 @@ def main():
         tot = 0.0
         for j in judges:
             cs = [c for c in todo if c["judge"] == j]
-            usd, worst = sum(est_usd(c) for c in cs), sum(est_usd(c, worst=True) for c in cs)
+            usd, worst = sum(est_usd(c) for c in cs), sum(est_usd(c, "worst") for c in cs)
             tot += usd
             print(f"{j:36s} calls {len(cs):6d}  expected ${usd:8.2f}  worst ${worst:8.2f}")
         print(f"{'total':36s} calls {len(todo):6d}  expected ${tot:8.2f}")
@@ -210,11 +229,15 @@ def main():
     key = os.environ.get("OPENROUTER_API_KEY", "")
     if not a.mock and not key:
         sys.exit("OPENROUTER_API_KEY is not set")
-    done = set()
-    if os.path.exists(a.out):
-        done = {json.loads(l)["id"] for l in open(a.out)}
+    done, spent = set(), 0.0
+    if os.path.exists(a.out):  # resume: spend already recorded counts against the cap; failed calls are redone
+        for line in open(a.out):
+            row = json.loads(line)
+            spent += row["usd"]
+            if not str(row.get("raw", "")).startswith("error:"):
+                done.add(row["id"])
     todo = [c for c in todo if call_id(c) not in done]
-    spent, written, lock, stop = 0.0, 0, threading.Lock(), time.time() + a.deadline_s
+    written, lock, stop = 0, threading.Lock(), time.time() + a.deadline_s
     budget = float("inf") if a.mock else a.budget_usd
     ask = ask_mock if a.mock else None
     out = open(a.out, "a")
@@ -243,7 +266,7 @@ def main():
                     sys.exit("a request outlived its timeout; stopping")
                 for f in fin:
                     reserved -= running.pop(f)
-            w = 0.0 if a.mock else est_usd(c, worst=True)
+            w = 0.0 if a.mock else est_usd(c, "cap")
             if spent + reserved + w > budget or time.time() > stop:
                 print(f"stopping: spent ${spent:.4f}, reserved ${reserved:.4f}, budget ${budget}, "
                       f"deadline {'passed' if time.time() > stop else 'ok'}")
