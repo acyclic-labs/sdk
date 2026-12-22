@@ -941,6 +941,8 @@ impl NativeEventDelivery {
                     WatchChange::Created(payload.0)
                 } else if mask & libc::IN_DELETE != 0 {
                     WatchChange::Removed(payload.0)
+                } else if mask & libc::IN_MODIFY != 0 {
+                    WatchChange::Modified(payload.0)
                 } else if mask & libc::IN_ATTRIB != 0 {
                     WatchChange::MetadataChanged(payload.0)
                 } else {
