@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "devDependencies": {
-    "miniflare": "4.20260730.0"
+    "miniflare": "5.20261217.1"
   }
 }
