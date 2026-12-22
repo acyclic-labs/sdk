@@ -395,9 +395,10 @@ async fn single_event_modify_and_attrib_captures_truncated_body_end_to_end()
             let _ = watch.poll(64, WorkBudget::UNBOUNDED, &cancel)?;
 
             if is_root {
+                let quoted = format!("'{}'", file.to_string_lossy().replace('\'', "'\\''"));
                 let cmd = match truncate_len {
-                    Some(n) => format!("truncate -s {n} {}", file.display()),
-                    None => format!(": > {}", file.display()),
+                    Some(n) => format!("truncate -s {n} -- {quoted}"),
+                    None => format!(": > {quoted}"),
                 };
                 let status = Command::new("su")
                     .args(["-s", "/bin/sh", "nobody", "-c", &cmd])
@@ -435,6 +436,16 @@ async fn single_event_modify_and_attrib_captures_truncated_body_end_to_end()
                 config.limits,
             )?;
             let batch_debug = format!("{batch:?}");
+            if !recursive {
+                assert!(
+                    matches!(
+                        &batch,
+                        WatchBatch::Changes { changes, .. }
+                            if changes.as_slice() == [WatchChange::Modified(ns_path.clone())]
+                    ),
+                    "recursive=false {label}: single IN_MODIFY|IN_ATTRIB event must emit one Modified hint, got {batch_debug}"
+                );
+            }
             let receipt = capture_watch_batch(
                 &mut checkout,
                 batch,
