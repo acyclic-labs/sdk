@@ -2120,6 +2120,11 @@ async fn capture_watch_batch_with_policy_inner<A: AsyncAuthorityStore, O: AsyncO
                 let current = current_record(&rename_records, &moved_away, &path);
                 ordinary
                     .entry(path)
+                    .and_modify(|(_, intent)| {
+                        if *intent == CaptureIntent::MetadataOnly {
+                            *intent = CaptureIntent::Complete;
+                        }
+                    })
                     .or_insert((current, CaptureIntent::Complete));
             }
             WatchChange::MetadataChanged(path) => {
