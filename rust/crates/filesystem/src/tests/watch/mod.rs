@@ -860,6 +860,8 @@ fn held_fence_queues_every_completed_write_and_hides_its_cookie()
 mod fence_cookie;
 #[cfg(target_os = "macos")]
 mod fsevents_fence;
+#[cfg(target_os = "linux")]
+mod inotify_mask_precedence;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod native_contract;
 #[cfg(target_os = "linux")]

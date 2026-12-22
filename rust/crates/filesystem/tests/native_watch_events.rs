@@ -123,3 +123,338 @@ async fn native_change_wait_uses_retained_events_and_settles_on_cancel_or_drop()
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+async fn read_checkout_file<
+    A: acyclic_fs::AsyncAuthorityStore + 'static,
+    O: acyclic_fs::AsyncObjectStore + 'static,
+>(
+    checkout: &mut acyclic_fs::Checkout<A, O>,
+    ns_path: &NamespacePath,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use acyclic_fs::ByteRange;
+    use acyclic_fs::kernel::FilePayload;
+
+    let cancel = CancellationToken::new();
+    let record = checkout
+        .lookup_no_follow(ns_path, WorkBudget::UNBOUNDED, &cancel)
+        .await?
+        .value
+        .record
+        .ok_or("expected file record in checkout")?;
+    let len = match record.payload {
+        FilePayload::InlineRegular(ref inline) => inline.as_bytes().len() as u64,
+        FilePayload::Regular { logical_bytes, .. } => logical_bytes,
+        other => return Err(format!("unexpected file payload: {other:?}").into()),
+    };
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(checkout
+        .read_file_range(
+            ns_path,
+            ByteRange {
+                offset: 0,
+                length: len,
+            },
+            WorkBudget::UNBOUNDED,
+            &cancel,
+        )
+        .await?
+        .value
+        .bytes
+        .to_vec())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn metadata_only_chmod_skips_body_reread_in_capture() -> Result<(), Box<dyn std::error::Error>>
+{
+    use acyclic_fs::model::{
+        AccessMode, CheckoutMode, ConsistencyMode, GenerationSelector, Lifecycle, MutationMode,
+        VolumeConfig,
+    };
+    use acyclic_fs::{
+        CaptureOptions, CapturePolicy, Fs, capture_baseline, capture_root_identity,
+        capture_watch_batch, host_path_to_namespace,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+
+    let body = vec![b'x'; 16 * 1024];
+    for recursive in [false, true] {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join(".acyclic"))?;
+        let file = root.path().join("target.txt");
+        std::fs::write(&file, &body)?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
+
+        let fs = Fs::memory();
+        let config = VolumeConfig::portable(Lifecycle::Ephemeral);
+        let cancel = CancellationToken::new();
+        let volume = fs
+            .create_volume(config, WorkBudget::UNBOUNDED, &cancel)
+            .await?
+            .value;
+        let mut checkout = volume
+            .checkout(
+                GenerationSelector::Head,
+                CheckoutMode {
+                    access: AccessMode::ReadWrite,
+                    consistency: ConsistencyMode::Pinned,
+                    mutations: MutationMode::PrivateOverlay,
+                },
+                WorkBudget::UNBOUNDED,
+                &cancel,
+            )
+            .await?
+            .value;
+
+        let excluded = vec![host_path_to_namespace(
+            Path::new(".acyclic"),
+            FilesystemProfile::Portable,
+            config.limits,
+        )?];
+        let policy = CapturePolicy::excluding(excluded.clone())?;
+        let options = CaptureOptions {
+            materialized_view: None,
+            source_root: root.path().to_owned(),
+            expected_root_identity: capture_root_identity(root.path())?,
+            source_namespace: None,
+            maximum_paths: Some(128),
+            maximum_extent_spans: Some(128),
+        };
+        let mut watch_options = NativeWatchOptions::new(config.limits);
+        watch_options.recursive = recursive;
+        let mut watch = NativeWatch::open_with_profile(
+            root.path(),
+            FilesystemProfile::Portable,
+            watch_options,
+        )?;
+        watch.exclude_subtrees(&excluded)?;
+        let scan = watch.begin_rescan()?;
+        let baseline = capture_baseline(
+            &mut checkout,
+            &options,
+            &policy,
+            WorkBudget::UNBOUNDED,
+            &cancel,
+        )
+        .await?
+        .value;
+        assert_eq!(
+            baseline.staged_file_bytes,
+            body.len() as u64,
+            "recursive={recursive}: baseline capture should stage the 16 KiB non-inline regular file"
+        );
+        let _ = watch.finish_rescan(scan)?;
+        watch.fence()?;
+        let _ = watch.poll(64, WorkBudget::UNBOUNDED, &cancel)?;
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        watch.fence()?;
+        let batch = watch.poll(64, WorkBudget::UNBOUNDED, &cancel)?.value;
+        let ns_path = host_path_to_namespace(
+            Path::new("target.txt"),
+            FilesystemProfile::Portable,
+            config.limits,
+        )?;
+        assert!(
+            matches!(
+                &batch,
+                WatchBatch::Changes { changes, .. }
+                    if changes.as_slice() == [WatchChange::MetadataChanged(ns_path.clone())]
+            ),
+            "recursive={recursive}: pure chmod should emit only MetadataChanged, got {batch:?}"
+        );
+        let receipt = capture_watch_batch(
+            &mut checkout,
+            batch,
+            &options,
+            &policy,
+            WorkBudget::UNBOUNDED,
+            &cancel,
+        )
+        .await?
+        .value;
+        assert_eq!(
+            receipt.capture.staged_file_bytes, 0,
+            "recursive={recursive}: pure metadata-only event must skip rereading/restaging the file body"
+        );
+        assert_eq!(
+            receipt.capture.changed_paths, 1,
+            "recursive={recursive}: pure metadata-only chmod must still update file metadata"
+        );
+        let got = read_checkout_file(&mut checkout, &ns_path).await?;
+        assert_eq!(got, body);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn single_event_modify_and_attrib_captures_truncated_body_end_to_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    use acyclic_fs::model::{
+        AccessMode, CheckoutMode, ConsistencyMode, GenerationSelector, Lifecycle, MutationMode,
+        VolumeConfig,
+    };
+    use acyclic_fs::{
+        CaptureOptions, CapturePolicy, Fs, capture_baseline, capture_root_identity,
+        capture_watch_batch, host_path_to_namespace,
+    };
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::path::Path;
+    use std::process::Command;
+
+    // Non-root truncate(2) or empty O_TRUNC on a setuid/setgid file clears the
+    // special bit and changes size in one kernel notify_change(ATTR_SIZE | ATTR_MODE),
+    // emitting a single inotify event with mask = IN_MODIFY | IN_ATTRIB (0x6).
+    let probe = tempfile::tempdir()?;
+    let is_root = std::fs::metadata(probe.path())?.uid() == 0;
+    drop(probe);
+    let cases: &[(&str, u32, Option<u64>, &[u8])] = if is_root {
+        &[
+            ("setuid_truncate_4", 0o4777, Some(4), b"hell"),
+            ("setgid_truncate_4", 0o2777, Some(4), b"hell"),
+            ("setuid_otrunc_empty", 0o4777, None, b""),
+        ]
+    } else {
+        &[
+            ("own_setuid_truncate_4", 0o4755, Some(4), b"hell"),
+            ("own_setgid_truncate_4", 0o2755, Some(4), b"hell"),
+            ("own_setuid_otrunc_empty", 0o4755, None, b""),
+        ]
+    };
+
+    for recursive in [false, true] {
+        for &(label, mode, truncate_len, expected) in cases {
+            let root = tempfile::tempdir()?;
+            if is_root {
+                std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777))?;
+            }
+            std::fs::create_dir(root.path().join(".acyclic"))?;
+            let file = root.path().join("priv.txt");
+            std::fs::write(&file, b"hello world\n")?;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))?;
+
+            let fs = Fs::memory();
+            let config = VolumeConfig::portable(Lifecycle::Ephemeral);
+            let cancel = CancellationToken::new();
+            let volume = fs
+                .create_volume(config, WorkBudget::UNBOUNDED, &cancel)
+                .await?
+                .value;
+            let mut checkout = volume
+                .checkout(
+                    GenerationSelector::Head,
+                    CheckoutMode {
+                        access: AccessMode::ReadWrite,
+                        consistency: ConsistencyMode::Pinned,
+                        mutations: MutationMode::PrivateOverlay,
+                    },
+                    WorkBudget::UNBOUNDED,
+                    &cancel,
+                )
+                .await?
+                .value;
+
+            let excluded = vec![host_path_to_namespace(
+                Path::new(".acyclic"),
+                FilesystemProfile::Portable,
+                config.limits,
+            )?];
+            let policy = CapturePolicy::excluding(excluded.clone())?;
+            let options = CaptureOptions {
+                materialized_view: None,
+                source_root: root.path().to_owned(),
+                expected_root_identity: capture_root_identity(root.path())?,
+                source_namespace: None,
+                maximum_paths: Some(128),
+                maximum_extent_spans: Some(128),
+            };
+            let mut watch_options = NativeWatchOptions::new(config.limits);
+            watch_options.recursive = recursive;
+            let mut watch = NativeWatch::open_with_profile(
+                root.path(),
+                FilesystemProfile::Portable,
+                watch_options,
+            )?;
+            watch.exclude_subtrees(&excluded)?;
+            let scan = watch.begin_rescan()?;
+            capture_baseline(
+                &mut checkout,
+                &options,
+                &policy,
+                WorkBudget::UNBOUNDED,
+                &cancel,
+            )
+            .await?;
+            let _ = watch.finish_rescan(scan)?;
+            watch.fence()?;
+            let _ = watch.poll(64, WorkBudget::UNBOUNDED, &cancel)?;
+
+            if is_root {
+                let cmd = match truncate_len {
+                    Some(n) => format!("truncate -s {n} {}", file.display()),
+                    None => format!(": > {}", file.display()),
+                };
+                let status = Command::new("su")
+                    .args(["-s", "/bin/sh", "nobody", "-c", &cmd])
+                    .status()?;
+                assert!(
+                    status.success(),
+                    "recursive={recursive} {label}: su nobody failed: {status}"
+                );
+            } else {
+                match truncate_len {
+                    Some(n) => {
+                        let opened = std::fs::OpenOptions::new().write(true).open(&file)?;
+                        opened.set_len(n)?;
+                    }
+                    None => {
+                        let _ = std::fs::OpenOptions::new()
+                            .write(true)
+                            .truncate(true)
+                            .open(&file)?;
+                    }
+                }
+            }
+            assert_eq!(std::fs::read(&file)?, expected);
+            let after_mode = std::fs::metadata(&file)?.permissions().mode() & 0o6000;
+            assert_eq!(
+                after_mode, 0,
+                "recursive={recursive} {label}: expected kernel to clear setuid/setgid bit on truncation"
+            );
+
+            watch.fence()?;
+            let batch = watch.poll(64, WorkBudget::UNBOUNDED, &cancel)?.value;
+            let ns_path = host_path_to_namespace(
+                Path::new("priv.txt"),
+                FilesystemProfile::Portable,
+                config.limits,
+            )?;
+            let batch_debug = format!("{batch:?}");
+            let receipt = capture_watch_batch(
+                &mut checkout,
+                batch,
+                &options,
+                &policy,
+                WorkBudget::UNBOUNDED,
+                &cancel,
+            )
+            .await?
+            .value;
+            let got = read_checkout_file(&mut checkout, &ns_path).await?;
+            assert_eq!(
+                got,
+                expected,
+                "recursive={recursive} {label}: expected captured bytes {:?}, got stale {:?} (staged={}, batch={batch_debug})",
+                String::from_utf8_lossy(expected),
+                String::from_utf8_lossy(&got),
+                receipt.capture.staged_file_bytes,
+            );
+        }
+    }
+    Ok(())
+}
