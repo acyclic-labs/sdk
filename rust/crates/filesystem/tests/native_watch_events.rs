@@ -304,8 +304,9 @@ async fn single_event_modify_and_attrib_captures_truncated_body_end_to_end()
         capture_watch_batch, host_path_to_namespace,
     };
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::process::CommandExt as _;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     // Non-root truncate(2) or empty O_TRUNC on a setuid/setgid file clears the
     // special bit and changes size in one kernel notify_change(ATTR_SIZE | ATTR_MODE),
@@ -317,7 +318,7 @@ async fn single_event_modify_and_attrib_captures_truncated_body_end_to_end()
         &[
             ("setuid_truncate_4", 0o4777, Some(4), b"hell"),
             ("setgid_truncate_4", 0o2777, Some(4), b"hell"),
-            ("setuid_otrunc_empty", 0o4777, None, b""),
+            ("setuid_truncate_0", 0o4777, None, b""),
         ]
     } else {
         &[
@@ -330,9 +331,6 @@ async fn single_event_modify_and_attrib_captures_truncated_body_end_to_end()
     for recursive in [false, true] {
         for &(label, mode, truncate_len, expected) in cases {
             let root = tempfile::tempdir()?;
-            if is_root {
-                std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777))?;
-            }
             std::fs::create_dir(root.path().join(".acyclic"))?;
             let file = root.path().join("priv.txt");
             std::fs::write(&file, b"hello world\n")?;
@@ -395,17 +393,22 @@ async fn single_event_modify_and_attrib_captures_truncated_body_end_to_end()
             let _ = watch.poll(64, WorkBudget::UNBOUNDED, &cancel)?;
 
             if is_root {
-                let quoted = format!("'{}'", file.to_string_lossy().replace('\'', "'\\''"));
-                let cmd = match truncate_len {
-                    Some(n) => format!("truncate -s {n} -- {quoted}"),
-                    None => format!(": > {quoted}"),
-                };
-                let status = Command::new("su")
-                    .args(["-s", "/bin/sh", "nobody", "-c", &cmd])
+                // Pass an already-open read-only descriptor via stdin and drop
+                // privileges directly on the child so `/proc/self/fd/0` reaches
+                // the fixture without traversing 0700 ancestor directories or
+                // invoking `su`/PAM or a shell.
+                let opened = std::fs::File::open(&file)?;
+                let target_len = truncate_len.unwrap_or(0).to_string();
+                let status = Command::new("truncate")
+                    .args(["-s", &target_len, "/proc/self/fd/0"])
+                    .current_dir("/")
+                    .stdin(Stdio::from(opened))
+                    .uid(65534)
+                    .gid(65534)
                     .status()?;
                 assert!(
                     status.success(),
-                    "recursive={recursive} {label}: su nobody failed: {status}"
+                    "recursive={recursive} {label}: privilege-dropped truncate failed: {status}"
                 );
             } else {
                 match truncate_len {
